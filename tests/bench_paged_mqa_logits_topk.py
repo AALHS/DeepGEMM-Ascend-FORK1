@@ -129,6 +129,14 @@ def check_edges(baseline_only):
             lens.extend(max(0, end - offset) for offset in (66, 37, 19, 11, 7, 3, 0))
         check_edge(kv, 32, 128, True, 128, False, k, lens, 7, width, baseline_only)
 
+    # Page-64 decode with an empty request, partial pages and a tied final row.
+    lens = [0] * 6 + [0, 511, 512, 513, 32767, 32768] * 15
+    check_edge(32768, 32, 128, True, 64, False, 512, lens, 6, 32768, baseline_only)
+
+    # The 129th KV tile has either one or 511 valid indices above uint16 range.
+    lens = [65535, 65536, 65537, 66047] * 24
+    check_edge(66047, 32, 128, True, 64, False, 512, lens, 1, 66047, baseline_only)
+
 
 def benchmark(kv, opts):
     args, lens = make_case(opts.q, kv, opts.heads, opts.dim, not opts.fp8, opts.page, opts.ascend_layout,
