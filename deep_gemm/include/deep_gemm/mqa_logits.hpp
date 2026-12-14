@@ -208,8 +208,10 @@ __aicore__ inline void mqa_logits_core_impl(
     const MakeScheduler& make_scheduler, uint32_t topk = 0
 ) {
     constexpr bool kIsPaged = kPageSize != 0;
+    // For 64-token pages, let AIV prefetch scales in parallel with AIC KV loads during online selection.
     constexpr bool kDirectPageSF = kIsPaged && !kUseAscendKVLayout && kCompact && kIsFP4 &&
-                                   kNumHeads == 32 && kHeadDim == 128 && SPLIT_KV == 512;
+                                   kNumHeads == 32 && kHeadDim == 128 && SPLIT_KV == 512 &&
+                                   !(kPageSize == 64 && kOnline);
     constexpr bool kVectorPageSF = kIsPaged && !kUseAscendKVLayout && !kDirectPageSF;
     static_assert(kNumKVStages % 2 == 0, "SF stages alternate between two AIVs");
     static_assert(SPLIT_KV == 256 or SPLIT_KV == 512, "Unsupported MQA KV tile");
