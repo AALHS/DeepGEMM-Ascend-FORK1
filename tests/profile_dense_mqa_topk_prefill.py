@@ -19,17 +19,17 @@ ROWS = 128
 CHUNKS = 32
 
 
-def make_layer():
+def make_layer(prefix_kv=0):
     if deep_gemm.get_num_sms() * 4 != ROWS:
         raise RuntimeError("This replay requires a 32-Cube device")
     dst = torch.empty((ROWS * CHUNKS, K), device="npu", dtype=torch.int32)
     segments = []
     for chunk in range(CHUNKS):
-        (q, key, weights, starts, _, width), _ = make_case(ROWS, 2048, 32, 128, K, fp4=True)
+        (q, key, weights, starts, _, width), _ = make_case(ROWS, prefix_kv + 2048, 32, 128, K, fp4=True)
         if not chunk:
             kv = key
         first = chunk * ROWS
-        ends = torch.tensor([(i + 1) // 2 for i in range(first, first + ROWS)],
+        ends = torch.tensor([prefix_kv + (i + 1) // 2 for i in range(first, first + ROWS)],
                             dtype=torch.int32, device="npu")
         segments.append(((q, kv, weights, starts, ends, width), dst[first:first + ROWS]))
 
@@ -95,13 +95,15 @@ def main():
     parser.add_argument("--trace-dir", type=Path, required=True)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--prefix-kv", type=int, choices=(0, 2048), default=0,
+                        help="Compressed keys visible before the 4096-token chunk")
     opts = parser.parse_args()
     if opts.rounds < 1:
         parser.error("--rounds must be positive")
     opts.trace_dir.mkdir(parents=True, exist_ok=False)
     torch.npu.set_device(opts.device)
     torch.manual_seed(1214)
-    arms = make_layer()
+    arms = make_layer(opts.prefix_kv)
     for r in range(3):
         for arm in order(r):
             arms[arm]()
