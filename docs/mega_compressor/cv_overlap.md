@@ -1,5 +1,7 @@
 # mega_compressor 的 Cube 与 Vector 重叠
 
+以下为历史仿真数据。96×1 的新调度没有采集新的指令覆盖率。[查看 12 月 14 日 4 号卡的 MegaCompressor 结果](../DeepInfer融合算子性能汇总.md#megacompressor)
+
 输入为 BF16，H=5120，D=512，C2 压缩，尾部 64 维交错 RoPE。FP4、FP8 每个物理 cmpKV 记录分别为 288、528 字节。调用返回 RoPE 前的 BF16 RMSNorm，另写 FP32 ring 和分页 cmpKV。
 
 ## 测量口径

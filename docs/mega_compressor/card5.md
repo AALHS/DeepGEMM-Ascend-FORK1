@@ -1,5 +1,7 @@
 # mega_compressor 融合性能与 C/V 重叠
 
+以下为历史数据，采自 12 月 11 日的 5 号卡。[查看 12 月 14 日 4 号卡的 MegaCompressor 结果](../DeepInfer融合算子性能汇总.md#megacompressor)
+
 2026-12-11 在 `a5_16_200` 的 Ascend950DT_9582 物理卡 5 实测。相对相同输入、相同输出契约的 ACLNN/torch_npu 拆分链，最终实现六组中有五组超过 2×。4K FP8 达到 1.73×。16×6 Decode 改善最大，FP4、FP8 相比原融合分别缩短约 40% 和 27%。
 
 ## 同卡性能

@@ -1,6 +1,10 @@
 # mega_compressor
 
-2026-12-11 的 CV 优化已在 Ascend950DT 卡 5 复测，覆盖两种 96-token Decode 和 4096-token Prefill。[最新融合、拆分链和 cannbot-dsl 耗时](card5.md) · [各小算子耗时](card5_breakdown.md)
+**2026-12-14 更新**　4 号卡 96×1 的 FP4 / FP8 融合耗时分别为 **18.374 / 18.043 µs**。16×6 为 **19.946 / 18.786 µs**，Prefill 4096 为 **120.7525 / 118.741 µs**。
+
+[最新 msprof 对照表](../DeepInfer融合算子性能汇总.md#megacompressor) · [两批结果 CSV](../../benchmarks/mega_compressor_950dt_20261214.csv) · [原始记录与小算子耗时](../../benchmarks/deepinfer_cv_950dt_20261214.zip)
+
+[12 月 11 日 5 号卡图重放和 DSL 对照](card5.md) · [5 号卡分项计时](card5_breakdown.md)
 
 `deep_gemm.mega_compressor` 在 Ascend 950 上完成 BF16 KV/gate 投影、按特征的 softmax pooling、RMSNorm、尾部 RoPE、动态量化和分页 cmpKV 写入。返回的 BF16 张量是 **RoPE 前的 RMSNorm**，可以直接作为 DeepInfer index-K 投影的输入。
 
@@ -88,6 +92,6 @@ eager 测量普通 Python API 从调用到 NPU 完成的一次延迟。Graph 使
 
 原始配对样本见 [eager](../../benchmarks/mega_compressor_950dt_eager.csv)、[短图](../../benchmarks/mega_compressor_950dt_graph4.csv)和[长图](../../benchmarks/mega_compressor_950dt_graph32.csv)。
 
-初版融合、DSL、优化融合及拆分链逐 kernel 的同板计时见[算子耗时明细](timings.md)。DeepInfer 的整模 profiling 已按 Decode 和 Prefill 提取了共享投影、两段压缩以及主 KV 尾段的耗时，见[现场调用与设备明细](timings.md#deepinfer-整模-profiling)。独立小算子基准尚未运行。
+初版融合、DSL、优化融合及拆分链逐 kernel 的同板计时见[算子耗时明细](timings.md)。DeepInfer 的整模 profiling 已按 Decode 和 Prefill 提取了共享投影、两段压缩以及主 KV 尾段的耗时，见[现场调用与设备明细](timings.md#deepinfer-整模-profiling)。12 月 14 日已单测 ACLNN/Torch 拆分链。DeepInfer 原生三段调用的独立基准仍未运行。
 
 96-token Decode 的全核指令重叠、4K 分片验证和对照版本见 [Cube 与 Vector 时间线](cv_overlap.md)。

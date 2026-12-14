@@ -1,6 +1,12 @@
 # mega_compressor 算子耗时
 
-2026-12-11 的 CV 优化已在 Ascend950DT 卡 5 复测，覆盖两种 96-token Decode 和 4096-token Prefill。[最新融合、拆分链和 cannbot-dsl 耗时](card5.md) · [各小算子耗时](card5_breakdown.md)
+**2026-12-14 更新**　4 号卡 96×1 的 FP4 / FP8 融合耗时分别为 **18.374 / 18.043 µs**。16×6 为 **19.946 / 18.786 µs**，Prefill 4096 为 **120.7525 / 118.741 µs**。
+
+[最新 msprof 对照表](../DeepInfer融合算子性能汇总.md#megacompressor) · [两批结果 CSV](../../benchmarks/mega_compressor_950dt_20261214.csv) · [原始记录与小算子耗时](../../benchmarks/deepinfer_cv_950dt_20261214.zip)
+
+## 历史记录
+
+[12 月 11 日 5 号卡图重放和 DSL 对照](card5.md) · [5 号卡分项计时](card5_breakdown.md)
 
 2026-12-10 在 `a5_16_200` 的 Ascend950DT_9582（卡 3）上测量。表中耗时单位为 µs/次。输入为 H=5120、D=512、C2 压缩、尾部 64 维交错 RoPE。两组 decode 各 96 个输入 token，产生 48 个有效压缩行。4K prefill 产生 2048 行。
 
