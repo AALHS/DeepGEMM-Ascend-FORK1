@@ -196,7 +196,8 @@ template <
     uint32_t kPageSize,
     bool kUseAscendKVLayout,
     typename MakeScheduler, bool kSelect = false, bool kCompact = false,
-    bool kRing = false, bool kOnline = false, uint32_t kQHTilesOverride = 0, bool kWideIndices = false
+    bool kRing = false, bool kOnline = false, uint32_t kQHTilesOverride = 0, bool kWideIndices = false,
+    bool kShortRing = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -291,7 +292,9 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kSelectionOffset = aligned(ub_sf_kv.offset(kNumSFUBStages), 256u);
     static_assert(ub_sf_kv.offset(kNumSFUBStages) <= kUBBudgetBytes, "Dynamic UB overflow");
     // Even and odd query tiles belong to separate vector subcores.
-    constexpr uint32_t kRowCapacity = kRing && !kIsPaged ? 32768u : 8192u;
+    static_assert(!kShortRing || (kSelect && kCompact && kRing && !kOnline && !kIsPaged &&
+                                 kNumQTokensPerBlock == 4 && kNumQTokensPerTile == 1));
+    constexpr uint32_t kRowCapacity = kRing && !kIsPaged && !kShortRing ? 32768u : 8192u;
     constexpr uint32_t kLocalRows = kNumQTokensPerBlock / 2;
     constexpr uint32_t kPositionsOffset = kSelectionOffset + kLocalRows * kRowCapacity * sizeof(uint16_t);
     constexpr uint32_t kPackedOffset = kPositionsOffset + mqa_topk::kCapacity * sizeof(uint16_t);
@@ -669,7 +672,18 @@ __aicore__ inline void mqa_logits_core_impl(
         } else {
             set_intra_block(PIPE_MTE3, sub_id, 0);
         }
-        asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
+        if constexpr (kShortRing) {
+            // This wave only owns four rows. Gather both weights for this AIV
+            // once, in the same even/odd order as its compact UB rows.
+            const uint32_t first = block_idx * kNumQTokensPerBlock + sub_id;
+            asc_copy_gm2ub_align(ub_weights.ptr(), weights.index(first, 0).ptr(), kLocalRows,
+                                 kNumHeads * sizeof(bfloat16_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 2u * weights.stride_outer * sizeof(bfloat16_t), kWeightStride * sizeof(bfloat16_t));
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        } else {
+            asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
+        }
 
         uint32_t num_active_tiles = 0, num_score_tiles = 0, consumed = 0;
         struct TileInfo {
@@ -682,28 +696,32 @@ __aicore__ inline void mqa_logits_core_impl(
             if (!num_score_tiles)
                 return;
 
-            // Protect prior VF reads before prefetching weights.
-            asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
-            for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx) {
-                auto& desc = tile_desc[stage_idx];
-                const uint32_t weight_idx = kRing ? ((desc.q_idx / kNumQTokensPerTile) % kNumQHTilesPerBlock) : stage_idx;
-                if (weight_queries[weight_idx] != desc.q_idx) {
-                    auto weight = ub_weights.ptr() + weight_idx * kNumQTokensPerTile * kWeightStride;
-                    asc_copy_gm2ub_align(weight, weights.index(desc.q_idx, 0).ptr(), desc.num_q_tokens_in_tile,
-                                         kNumHeads * sizeof(bfloat16_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
-                                         weights.stride_outer * sizeof(bfloat16_t), kWeightStride * sizeof(bfloat16_t));
-                    weight_queries[weight_idx] = desc.q_idx;
+            if constexpr (kShortRing) {
+                tile_desc[0].weight_idx = tile_desc[0].local_tile;
+            } else {
+                // Protect prior VF reads before prefetching weights.
+                asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
+                for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx) {
+                    auto& desc = tile_desc[stage_idx];
+                    const uint32_t weight_idx = kRing ? ((desc.q_idx / kNumQTokensPerTile) % kNumQHTilesPerBlock) : stage_idx;
+                    if (weight_queries[weight_idx] != desc.q_idx) {
+                        auto weight = ub_weights.ptr() + weight_idx * kNumQTokensPerTile * kWeightStride;
+                        asc_copy_gm2ub_align(weight, weights.index(desc.q_idx, 0).ptr(), desc.num_q_tokens_in_tile,
+                                             kNumHeads * sizeof(bfloat16_t), 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                             weights.stride_outer * sizeof(bfloat16_t), kWeightStride * sizeof(bfloat16_t));
+                        weight_queries[weight_idx] = desc.q_idx;
+                    }
+                    desc.weight_idx = weight_idx;
                 }
-                desc.weight_idx = weight_idx;
-            }
 
-            // Wait for weights and all scores.
-            if constexpr (!kRing) {
-                for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx)
-                    wait_intra_block(PIPE_MTE2, sub_id, 0);
+                // Wait for weights and all scores.
+                if constexpr (!kRing) {
+                    for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx)
+                        wait_intra_block(PIPE_MTE2, sub_id, 0);
+                }
+                asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
             }
-            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
             if constexpr (kRing)
                 wait_intra_block(PIPE_V, sub_id, 2u * (consumed & 1u));
             else
@@ -778,7 +796,8 @@ __aicore__ inline void mqa_logits_core_impl(
             }
 
             // Release weights, store prior logits, and return score credits.
-            asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
+            if constexpr (!kShortRing)
+                asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
             if constexpr (kRing) {
                 // No GM logits drain on this route. The last reader of the score slot is V.
                 set_intra_block(PIPE_V, sub_id, 2u * (consumed & 1u));
@@ -949,7 +968,8 @@ __aicore__ inline void mqa_logits_core_impl(
             }
         }
 
-        asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
+        if constexpr (!kShortRing)
+            asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
 
         // Flush local logits before joining the other AIV.
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
@@ -990,6 +1010,50 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
     __gm__ uint32_t* cu_seq_len_k_start, __gm__ uint32_t* cu_seq_len_k_end, uint32_t topk
 ) {
     asc_init();
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    if constexpr (kSelect && kCompact && kIsFP4 && kNumHeads == 32 && kHeadDim == 128 &&
+                  kMadM == 64 && SPLIT_KV == 512) {
+        // Each 32-head MAD produces one row. FIX alternates destinations
+        // 0,1,0,1 while each AIV consumes its two independent score slots.
+        if (num_q_tokens == 4u * kNumCores && num_kv_tokens <= mqa_topk::kCapacity && topk == 512) {
+            // Decide on the whole MIX group before allocating any score credits.
+            // Every available position belongs to TopK when all four rows fit.
+            const uint32_t first = 4u * block_idx;
+            uint32_t lengths[4];
+            bool all_fit = true;
+            for (uint32_t r = 0; r < 4; ++r) {
+                const uint32_t start = cu_seq_len_k_start[first + r];
+                const uint32_t end = min(cu_seq_len_k_end[first + r], num_kv_tokens);
+                lengths[r] = end > start ? end - start : 0u;
+                if (lengths[r] > topk) {
+                    all_fit = false;
+                    break;
+                }
+            }
+            if (all_fit) {
+                if ASCEND_IS_AIV {
+                    auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
+                    auto* indices = reinterpret_cast<__gm__ int32_t*>(logits.addr);
+                    const uint32_t offset = 2u * asc_get_sub_block_id();
+                    for (uint32_t r = offset; r < offset + 2; ++r)
+                        mqa_topk::finish_row(nullptr, nullptr, packed,
+                                             indices + static_cast<uint64_t>(first + r) * logits.stride_outer,
+                                             lengths[r], topk);
+                }
+                return;
+            }
+            const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
+                return MQALogitsScheduler<4, SPLIT_KV, kNumCores>(
+                    core_id, num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, kNumHeads);
+            };
+            mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, 32u, kNumCDStages,
+                                 kNumQStages, kNumKVStages, 0u, false, decltype(make_scheduler),
+                                 true, true, true, false, 4u, false, true>(
+                q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
+            return;
+        }
+    }
+#endif
     // In selection mode each vector subcore owns a complete query across all KV splits.
     constexpr bool kLongRow = kSelect && kCompact && kNumHeads == 32 && kMadM == 32;
     const auto run = [&](auto online, auto wide) __aicore__ {
