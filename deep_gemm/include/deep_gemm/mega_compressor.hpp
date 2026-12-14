@@ -227,6 +227,12 @@ __global__ __mix__(1, 2) void mega_compressor_impl(Args) {
         const uint32_t sub = asc_get_sub_block_id();
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
         if constexpr (Ratio == 2) {
+            if constexpr (Hidden == 5120 && RecordBytes == 528 && RotaryDim == 64 && !Neox) {
+                if (a.batch == a.tokens && !a.cu && !a.cu_out && a.batch > Cores * 2 && a.batch <= Cores * 4) {
+                    run_single_token<RecordBytes, RotaryDim, Neox>(a, sub, Cores * 2);
+                    return;
+                }
+            }
             const uint32_t groups = decode_groups_per_request(a, Cores * 2);
             if (groups) {
                 run_decode_groups<RecordBytes, RotaryDim, Neox>(a, groups, sub);
