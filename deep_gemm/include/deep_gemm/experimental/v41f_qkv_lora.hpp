@@ -703,6 +703,8 @@ __aicore__ __forceinline__ void qkv_projection(
     }
 }
 
+#include <deep_gemm/experimental/v41f_qkv_lora_early_wb2.hpp>
+
 // Project the normalized and quantized Q latent representation
 template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock>
 __aicore__ __forceinline__ void q_projection(
@@ -880,6 +882,12 @@ __aicore__ __forceinline__ void q_projection(
         const uint32_t subblock_idx = asc_get_sub_block_id();
         const auto run_transform = [&]<bool kIsQ>() __aicore__ {
             using Layout = TransformLayout<kIsQ>;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+            constexpr bool kEarlyWB2 = kSingleMBlock and BLOCK_M == 96 and (kIsQ or kEarlyWB2Both);
+#else
+            constexpr bool kEarlyWB2 = false;
+#endif
+            const bool early_wb2 = kEarlyWB2 and shape_m == BLOCK_M;
             constexpr uint32_t kNumRows = Layout::kNumRows, kLatentDim = Layout::kLatentDim, kOutputStride = Layout::kOutputStride;
             static_assert(Layout::kEnd <= UBSizeBytes);
 
@@ -905,13 +913,20 @@ __aicore__ __forceinline__ void q_projection(
                 load_rope(first_row, min(num_rows_per_core, shape_m - first_row));
             }
             prestage_q_weight<BLOCK_M, BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+            if (early_wb2)
+                notify<PIPE_MTE3, PIPE_MTE2>(kFirstWeightDone);
+            const auto prefetch_weights = [&]() __aicore__ {
+                prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                if (early_wb2)
+                    prefetch_early_wb2<kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+            };
 
             // Transform QKV activations once every AIC finishes its stores
             wait_intra_block(PIPE_MTE2, subblock_idx, kQKVReadyEvent);
             if (first_row >= shape_m) {
                 if constexpr (kIsQ)
                     set_intra_block(PIPE_MTE3, subblock_idx, kQFirstReadyEvent);
-                prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                prefetch_weights();
             }
 
             for (uint32_t row_base = first_row; row_base < shape_m; row_base += kNumAICores * num_rows_per_core) {
@@ -924,7 +939,7 @@ __aicore__ __forceinline__ void q_projection(
                               kLatentDim * sizeof(bfloat16_t), kQKVDim * sizeof(bfloat16_t), kLatentDim * sizeof(bfloat16_t));
                 notify<PIPE_MTE2, PIPE_V>(kTransformFull);
                 if (row_base == first_row)
-                    prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                    prefetch_weights();
                 wait<PIPE_MTE2, PIPE_V>(kTransformFull);
 
                 // Publish the first Q K-block immediately so AIC overlaps L1A startup with remaining quantization
@@ -968,6 +983,12 @@ __aicore__ __forceinline__ void q_projection(
 
             if constexpr (kIsQ)
                 set_intra_block(PIPE_MTE3, subblock_idx, kQReadyEvent);
+            if constexpr (kEarlyWB2) {
+                if (early_wb2) {
+                    stage_q_weight_early_wb2<SHAPE_N, BLOCK_M, BLOCK_N, kNumL1Stages, kL2CtrlB>(gm_b.ptr());
+                    return;
+                }
+            }
             stage_q_weight<SHAPE_N, BLOCK_M, BLOCK_N, kNumL1Stages, kSingleMBlock, kL2CtrlB>(gm_b.ptr(), shape_m);
         };
         if (subblock_idx == 0)
