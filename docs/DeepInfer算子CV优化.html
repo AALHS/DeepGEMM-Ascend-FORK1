@@ -24,31 +24,32 @@ thead th{padding-top:12px;padding-bottom:12px}main>p:nth-child(2){color:#486568}
 <p><strong>每段 4096 token</strong> 有 <strong>126 次主路径计算</strong>，对应 <strong>270 个小算子任务</strong>。200 机器的两段采样合计 252 次、540 个任务。每组现场小算子按一次计算统计，稠密 MQA 按 Q=128 块计。原始记录只包含这些拆分调用，融合耗时取自独立板测，无法据此确认整模中融合核的发射次数。</p>
 <p><a href="../benchmarks/deepinfer_prefill4096_20261214.xlsx">Excel 分算子明细</a> · <a href="../benchmarks/deepinfer_prefill4096_summary_20261214.csv">分列汇总 CSV</a> · <a href="../benchmarks/deepinfer_prefill4096_calls_20261214.csv">312 次调用与原始行号 CSV</a></p>
 <p>表中耗时均为 msprof 的 Duration，单位为 µs。小算子按发射顺序分列，每列独立取中位数。<strong>现场合计</strong>先对同一次调用求和，再取中位数。两段使用相同形状时合并取样，KV 不同的路径分行展示。</p>
+<p><strong>性能增益 = 融合前耗时 − 融合后耗时</strong>。正值表示节省的时间，负值表示增加的时间。按本行的单次或整层耗时计算，未乘调用次数。现场与独立板测的差值仅供参考。</p>
 <h3>4K 主路径 · 每次计算</h3>
-<div class="table-wrap" role="region" tabindex="0" aria-label="主路径实际次数和分项中位数"><table><thead><tr><th scope="col">算子与规模</th><th scope="col">第一段</th><th scope="col">第二段</th><th scope="col">总次数</th><th scope="col">小算子 1</th><th scope="col">小算子 2</th><th scope="col">小算子 3</th><th scope="col">小算子 4</th><th scope="col">小算子 5</th><th scope="col">小算子 6</th><th scope="col">现场合计</th><th scope="col">独立融合</th></tr></thead><tbody>
-<tr><th scope="row">IndexPrologQW<br>T=4096</th><td class="num">3</td><td class="num">3</td><td class="num"><strong>6</strong></td><td class="num"><span>W32 投影</span><br>19.3245</td><td class="num"><span>Cast</span><br>4.644</td><td class="num"><span>索引 Q-B</span><br>54.9555</td><td class="num"><span>RoPE+MXFP4</span><br>42.9705</td><td class="num">—</td><td class="num">—</td><td class="num">121.081</td><td class="num"><strong>67.062</strong></td></tr>
-<tr><th scope="row">IndexPrologK<br>2048 行 · 页 64</th><td class="num">3</td><td class="num">3</td><td class="num"><strong>6</strong></td><td class="num"><span>K 投影</span><br>4.979</td><td class="num"><span>K 变换与写入</span><br>9.165</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">14.085</td><td class="num"><strong>12.762</strong></td></tr>
-<tr><th scope="row">IndexPrologK<br>4096 行 · 页 128</th><td class="num">1</td><td class="num">1</td><td class="num"><strong>2</strong></td><td class="num"><span>K 投影</span><br>6.4915</td><td class="num"><span>K 变换与写入</span><br>14.409</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">20.9005</td><td class="num"><strong>17.976</strong></td></tr>
-<tr><th scope="row">MQA + TopK<br>Q=128 · KV=2048</th><td class="num">96</td><td class="num">0</td><td class="num"><strong>96</strong></td><td class="num"><span>Logits</span><br>11.000</td><td class="num"><span>Token TopK</span><br>6.6645</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">17.5135</td><td class="num"><strong>7.4405</strong></td></tr>
-<tr><th scope="row">MQA + TopK<br>Q=128 · KV=4096</th><td class="num">0</td><td class="num">96</td><td class="num"><strong>96</strong></td><td class="num"><span>Logits</span><br>21.413</td><td class="num"><span>Token TopK</span><br>7.2725</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">28.630</td><td class="num"><strong>10.208</strong></td></tr>
-<tr><th scope="row">MegaCompressor<br>C2 · T=4096</th><td class="num">3</td><td class="num">3</td><td class="num"><strong>6</strong></td><td class="num"><span>投影 1</span><br>55.3985</td><td class="num"><span>投影 2</span><br>54.542</td><td class="num"><span>Concat</span><br>14.366</td><td class="num"><span>C2 压缩</span><br>18.120</td><td class="num"><span>更新 ring</span><br>3.297</td><td class="num"><span>Norm/RoPE/写入</span><br>8.630</td><td class="num">154.266</td><td class="num"><span>FP4 <strong>120.7525</strong></span><br>FP8 <strong>118.741</strong></td></tr>
-<tr><th scope="row">MegaMHC + MegaGate<br>T=4096</th><td class="num">20</td><td class="num">20</td><td class="num"><strong>40</strong></td><td class="num"><span>mHC</span><br>155.107</td><td class="num"><span>Gate</span><br>56.878</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">211.9515</td><td class="num"><strong>207.199</strong></td></tr>
+<div class="table-wrap" role="region" tabindex="0" aria-label="主路径实际次数和分项中位数"><table><thead><tr><th scope="col">算子与规模</th><th scope="col">第一段</th><th scope="col">第二段</th><th scope="col">总次数</th><th scope="col">小算子 1</th><th scope="col">小算子 2</th><th scope="col">小算子 3</th><th scope="col">小算子 4</th><th scope="col">小算子 5</th><th scope="col">小算子 6</th><th scope="col">现场合计</th><th scope="col">独立融合</th><th scope="col">性能增益（µs）</th></tr></thead><tbody>
+<tr><th scope="row">IndexPrologQW<br>T=4096</th><td class="num">3</td><td class="num">3</td><td class="num"><strong>6</strong></td><td class="num"><span>W32 投影</span><br>19.3245</td><td class="num"><span>Cast</span><br>4.644</td><td class="num"><span>索引 Q-B</span><br>54.9555</td><td class="num"><span>RoPE+MXFP4</span><br>42.9705</td><td class="num">—</td><td class="num">—</td><td class="num">121.081</td><td class="num"><strong>67.062</strong></td><td class="num"><strong>54.019</strong></td></tr>
+<tr><th scope="row">IndexPrologK<br>2048 行 · 页 64</th><td class="num">3</td><td class="num">3</td><td class="num"><strong>6</strong></td><td class="num"><span>K 投影</span><br>4.979</td><td class="num"><span>K 变换与写入</span><br>9.165</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">14.085</td><td class="num"><strong>12.762</strong></td><td class="num"><strong>1.323</strong></td></tr>
+<tr><th scope="row">IndexPrologK<br>4096 行 · 页 128</th><td class="num">1</td><td class="num">1</td><td class="num"><strong>2</strong></td><td class="num"><span>K 投影</span><br>6.4915</td><td class="num"><span>K 变换与写入</span><br>14.409</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">20.9005</td><td class="num"><strong>17.976</strong></td><td class="num"><strong>2.9245</strong></td></tr>
+<tr><th scope="row">MQA + TopK<br>Q=128 · KV=2048</th><td class="num">96</td><td class="num">0</td><td class="num"><strong>96</strong></td><td class="num"><span>Logits</span><br>11.000</td><td class="num"><span>Token TopK</span><br>6.6645</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">17.5135</td><td class="num"><strong>7.4405</strong></td><td class="num"><strong>10.073</strong></td></tr>
+<tr><th scope="row">MQA + TopK<br>Q=128 · KV=4096</th><td class="num">0</td><td class="num">96</td><td class="num"><strong>96</strong></td><td class="num"><span>Logits</span><br>21.413</td><td class="num"><span>Token TopK</span><br>7.2725</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">28.630</td><td class="num"><strong>10.208</strong></td><td class="num"><strong>18.422</strong></td></tr>
+<tr><th scope="row">MegaCompressor<br>C2 · T=4096</th><td class="num">3</td><td class="num">3</td><td class="num"><strong>6</strong></td><td class="num"><span>投影 1</span><br>55.3985</td><td class="num"><span>投影 2</span><br>54.542</td><td class="num"><span>Concat</span><br>14.366</td><td class="num"><span>C2 压缩</span><br>18.120</td><td class="num"><span>更新 ring</span><br>3.297</td><td class="num"><span>Norm/RoPE/写入</span><br>8.630</td><td class="num">154.266</td><td class="num"><span>FP4 <strong>120.7525</strong></span><br>FP8 <strong>118.741</strong></td><td class="num"><strong>FP4 33.5135<br>FP8 35.525</strong></td></tr>
+<tr><th scope="row">MegaMHC + MegaGate<br>T=4096</th><td class="num">20</td><td class="num">20</td><td class="num"><strong>40</strong></td><td class="num"><span>mHC</span><br>155.107</td><td class="num"><span>Gate</span><br>56.878</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">211.9515</td><td class="num"><strong>207.199</strong></td><td class="num"><strong>4.7525</strong></td></tr>
 </tbody></table></div>
 <p>每个有数值的小算子均执行了该行所列的总次数。IndexPrologQW 现场含 Cast，融合返回 FP32。MegaCompressor 的第六项包含归一化、旋转和缓存写入。FP4 和 FP8 共用 6 次现场记录。<strong>Paged MQA + TopK 与 Paged Sparse MQA + TopK 在两段均为 0 次</strong>，包括 FIRST 和 REUSE。</p>
 <h3>稠密 MQA + TopK · 每层 32 块</h3>
-<div class="table-wrap" role="region" tabindex="0" aria-label="按层合计的稠密 MQA 耗时"><table><thead><tr><th scope="col">段</th><th scope="col">KV</th><th scope="col">层数</th><th scope="col">总块数</th><th scope="col">Logits ×32</th><th scope="col">TopK ×32</th><th scope="col">现场每层</th><th scope="col">融合核 ×32</th><th scope="col">拼接与补位</th><th scope="col">融合每层</th></tr></thead><tbody>
-<tr><th scope="row">1</th><td class="num">2048</td><td class="num">3</td><td class="num">96</td><td class="num">345.997</td><td class="num">207.592</td><td class="num">553.595</td><td class="num">219.759</td><td class="num">16.4505</td><td class="num"><strong>236.6825</strong></td></tr>
-<tr><th scope="row">2</th><td class="num">4096</td><td class="num">3</td><td class="num">96</td><td class="num">684.432</td><td class="num">234.601</td><td class="num">919.786</td><td class="num">325.5935</td><td class="num">16.1995</td><td class="num"><strong>341.8245</strong></td></tr>
+<div class="table-wrap" role="region" tabindex="0" aria-label="按层合计的稠密 MQA 耗时"><table><thead><tr><th scope="col">段</th><th scope="col">KV</th><th scope="col">层数</th><th scope="col">总块数</th><th scope="col">Logits ×32</th><th scope="col">TopK ×32</th><th scope="col">现场每层</th><th scope="col">融合核 ×32</th><th scope="col">拼接与补位</th><th scope="col">融合每层</th><th scope="col">性能增益（µs）</th></tr></thead><tbody>
+<tr><th scope="row">1</th><td class="num">2048</td><td class="num">3</td><td class="num">96</td><td class="num">345.997</td><td class="num">207.592</td><td class="num">553.595</td><td class="num">219.759</td><td class="num">16.4505</td><td class="num"><strong>236.6825</strong></td><td class="num"><strong>316.9125</strong></td></tr>
+<tr><th scope="row">2</th><td class="num">4096</td><td class="num">3</td><td class="num">96</td><td class="num">684.432</td><td class="num">234.601</td><td class="num">919.786</td><td class="num">325.5935</td><td class="num">16.1995</td><td class="num"><strong>341.8245</strong></td><td class="num"><strong>577.9615</strong></td></tr>
 </tbody></table></div>
 <p>两段共 <strong>6 层、192 块</strong>。第一张表的单块融合耗时分别取自 4 号卡每档 10 轮共 320 个融合核，未包含后处理。整层表按每轮 32 个融合核加 Concat、Equal、MaskedFill 后取中位数。</p>
 <h3>紧凑段 · 单独统计的 60 次计算</h3>
-<div class="table-wrap" role="region" tabindex="0" aria-label="紧凑段的实际次数和分项中位数"><table><thead><tr><th scope="col">算子与规模</th><th scope="col">第一段</th><th scope="col">第二段</th><th scope="col">总次数</th><th scope="col">小算子 1</th><th scope="col">小算子 2</th><th scope="col">小算子 3</th><th scope="col">小算子 4</th><th scope="col">小算子 5</th><th scope="col">现场合计</th><th scope="col">独立融合</th><th scope="col">另计还原</th></tr></thead><tbody>
-<tr><th scope="row">Sparse MQA + TopK<br>Q=1 · 来源 KV=4096</th><td class="num">4</td><td class="num">0</td><td class="num"><strong>4</strong></td><td class="num"><span>Logits</span><br>7.329</td><td class="num"><span>Token TopK</span><br>3.0875</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">10.4165</td><td class="num"><strong>7.3555</strong></td><td class="num">2.4485</td></tr>
-<tr><th scope="row">Sparse MQA + TopK<br>Q=1 · 来源 KV=8192</th><td class="num">0</td><td class="num">4</td><td class="num"><strong>4</strong></td><td class="num"><span>Logits</span><br>12.251</td><td class="num"><span>Token TopK</span><br>5.877</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">18.170</td><td class="num"><strong>12.1345</strong></td><td class="num">2.0385</td></tr>
-<tr><th scope="row">IndexPrologQW<br>Q=1</th><td class="num">5</td><td class="num">5</td><td class="num"><strong>10</strong></td><td class="num"><span>W32 投影</span><br>3.7975</td><td class="num"><span>索引 Q-B</span><br>4.864</td><td class="num"><span>RoPE+MXFP4</span><br>7.465</td><td class="num">—</td><td class="num">—</td><td class="num">16.140</td><td class="num"><strong>6.328</strong></td><td class="num">—</td></tr>
-<tr><th scope="row">MegaMHC + MegaGate<br>行块 16</th><td class="num">20</td><td class="num">20</td><td class="num"><strong>40</strong></td><td class="num"><span>mHC</span><br>8.738</td><td class="num"><span>Gate</span><br>5.3565</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">14.1235</td><td class="num">—</td><td class="num">—</td></tr>
-<tr><th scope="row">MQA 候选源<br>Q=1 · 来源 KV=4096</th><td class="num">1</td><td class="num">0</td><td class="num"><strong>1</strong></td><td class="num"><span>Logits</span><br>6.015</td><td class="num"><span>块最大值 1</span><br>3.610</td><td class="num"><span>块最大值 2</span><br>2.737</td><td class="num"><span>块 TopK</span><br>2.674</td><td class="num"><span>Token TopK</span><br>3.802</td><td class="num">18.838</td><td class="num">—</td><td class="num">—</td></tr>
-<tr><th scope="row">MQA 候选源<br>Q=1 · 来源 KV=8192</th><td class="num">0</td><td class="num">1</td><td class="num"><strong>1</strong></td><td class="num"><span>Logits</span><br>9.630</td><td class="num"><span>块最大值 1</span><br>3.675</td><td class="num"><span>块最大值 2</span><br>4.023</td><td class="num"><span>块 TopK</span><br>2.670</td><td class="num"><span>Token TopK</span><br>7.523</td><td class="num">27.521</td><td class="num">—</td><td class="num">—</td></tr>
+<div class="table-wrap" role="region" tabindex="0" aria-label="紧凑段的实际次数和分项中位数"><table><thead><tr><th scope="col">算子与规模</th><th scope="col">第一段</th><th scope="col">第二段</th><th scope="col">总次数</th><th scope="col">小算子 1</th><th scope="col">小算子 2</th><th scope="col">小算子 3</th><th scope="col">小算子 4</th><th scope="col">小算子 5</th><th scope="col">现场合计</th><th scope="col">独立融合</th><th scope="col">性能增益（µs）</th><th scope="col">另计还原</th></tr></thead><tbody>
+<tr><th scope="row">Sparse MQA + TopK<br>Q=1 · 来源 KV=4096</th><td class="num">4</td><td class="num">0</td><td class="num"><strong>4</strong></td><td class="num"><span>Logits</span><br>7.329</td><td class="num"><span>Token TopK</span><br>3.0875</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">10.4165</td><td class="num"><strong>7.3555</strong></td><td class="num"><strong>3.061</strong></td><td class="num">2.4485</td></tr>
+<tr><th scope="row">Sparse MQA + TopK<br>Q=1 · 来源 KV=8192</th><td class="num">0</td><td class="num">4</td><td class="num"><strong>4</strong></td><td class="num"><span>Logits</span><br>12.251</td><td class="num"><span>Token TopK</span><br>5.877</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">18.170</td><td class="num"><strong>12.1345</strong></td><td class="num"><strong>6.0355</strong></td><td class="num">2.0385</td></tr>
+<tr><th scope="row">IndexPrologQW<br>Q=1</th><td class="num">5</td><td class="num">5</td><td class="num"><strong>10</strong></td><td class="num"><span>W32 投影</span><br>3.7975</td><td class="num"><span>索引 Q-B</span><br>4.864</td><td class="num"><span>RoPE+MXFP4</span><br>7.465</td><td class="num">—</td><td class="num">—</td><td class="num">16.140</td><td class="num"><strong>6.328</strong></td><td class="num"><strong>9.812</strong></td><td class="num">—</td></tr>
+<tr><th scope="row">MegaMHC + MegaGate<br>行块 16</th><td class="num">20</td><td class="num">20</td><td class="num"><strong>40</strong></td><td class="num"><span>mHC</span><br>8.738</td><td class="num"><span>Gate</span><br>5.3565</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">14.1235</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><th scope="row">MQA 候选源<br>Q=1 · 来源 KV=4096</th><td class="num">1</td><td class="num">0</td><td class="num"><strong>1</strong></td><td class="num"><span>Logits</span><br>6.015</td><td class="num"><span>块最大值 1</span><br>3.610</td><td class="num"><span>块最大值 2</span><br>2.737</td><td class="num"><span>块 TopK</span><br>2.674</td><td class="num"><span>Token TopK</span><br>3.802</td><td class="num">18.838</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><th scope="row">MQA 候选源<br>Q=1 · 来源 KV=8192</th><td class="num">0</td><td class="num">1</td><td class="num"><strong>1</strong></td><td class="num"><span>Logits</span><br>9.630</td><td class="num"><span>块最大值 1</span><br>3.675</td><td class="num"><span>块最大值 2</span><br>4.023</td><td class="num"><span>块 TopK</span><br>2.670</td><td class="num"><span>Token TopK</span><br>7.523</td><td class="num">27.521</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
 </tbody></table></div>
 <p>紧凑段每段还有 30 次计算。Sparse MQA 的 8 个索引还原任务单列。候选源还要输出候选块，无法直接替换为只返回 token 索引的融合核。行块 16 的 mHC 与 Gate 暂无对应融合计时。全部逐次明细覆盖 684 个互不重复的设备任务。</p>
 </section>
@@ -61,54 +62,63 @@ thead th{padding-top:12px;padding-bottom:12px}main>p:nth-child(2){color:#486568}
 <th scope="col">算子</th>
 <th scope="col">Decode 96 · 旧现场 → 融合</th>
 <th scope="col">Prefill 4096 · 新现场 → 融合</th>
+<th scope="col">Prefill 性能增益（µs）</th>
 <th scope="col">Prefill 每段计算次数</th>
 <th scope="col">对照说明</th>
 </tr></thead><tbody>
 <tr><th scope="row">Index Prolog QW</th>
 <td>W32 33.312、W1056 47.318 → <strong>9.579</strong></td>
 <td>121.081 → <strong>67.062</strong></td>
+<td class="num"><strong>54.019</strong></td>
 <td>3 次，另有紧凑段 5 次</td>
 <td>Prefill 已拆出 W32 和索引 Q-B。融合 W 为 FP32，现场含 BF16 Cast</td>
 </tr>
 <tr><th scope="row">Index Prolog K</th>
 <td>页 64 为 7.971 → <strong>6.109</strong>，页 128 为 8.644 → <strong>5.838</strong></td>
 <td>页 64 为 14.085 → <strong>12.762</strong>，页 128 为 20.9005 → <strong>17.976</strong></td>
+<td class="num"><strong>页64 1.323<br>页128 2.9245</strong></td>
 <td>4 次，页 64 有 3 次，页 128 有 1 次</td>
 <td>两档 K 行数分别为 2048、4096</td>
 </tr>
 <tr><th scope="row">MQA Logits + TopK</th>
 <td>走分页路径</td>
 <td>KV=2048 为 553.595 → <strong>236.6825</strong>，KV=4096 为 919.786 → <strong>341.8245</strong></td>
+<td class="num"><strong>KV=2048 316.9125<br>KV=4096 577.9615</strong></td>
 <td>3 层，共 96 块，另有候选源 1 次</td>
 <td>每层 32 块，同卡复测含拼接和补位</td>
 </tr>
 <tr><th scope="row">Sparse MQA Logits + TopK</th>
 <td>走分页稀疏路径</td>
 <td>第一段 10.4165 → <strong>7.3555</strong>，第二段 18.170 → <strong>12.1345</strong></td>
+<td class="num"><strong>第一段 3.061<br>第二段 6.0355</strong></td>
 <td>紧凑段 4 次</td>
 <td>每段 4 次 Q=1 紧凑调用，不算入 4K 主路径</td>
 </tr>
 <tr><th scope="row">Paged MQA Logits + TopK</th>
 <td>直接链 58.925 → <strong>43.987 / 102.003</strong></td>
 <td>走非分页路径</td>
+<td class="num">—</td>
 <td>0 次</td>
 <td>按 16×6、96×1 列出，独立 KV=32768</td>
 </tr>
 <tr><th scope="row">Paged Sparse MQA Logits + TopK</th>
 <td>FIRST 73.847 → <strong>61.775 / 103.894</strong>，REUSE 39.199 → <strong>34.112 / 40.703</strong></td>
 <td>走非分页稀疏路径</td>
+<td class="num">—</td>
 <td>0 次</td>
 <td>按 16×6、96×1 列出，独立 KV=65536</td>
 </tr>
 <tr><th scope="row">MegaCompressor</th>
 <td>29.314 → 16×6 <strong>19.946 / 18.786</strong>，96×1 <strong>18.374 / 18.043</strong></td>
 <td>154.266 → <strong>120.7525 / 118.741</strong></td>
+<td class="num"><strong>FP4 33.5135<br>FP8 35.525</strong></td>
 <td>3 次</td>
 <td>依次为 FP4、FP8。现场 Decode 含共享投影，Prefill 含独立双投影和拼接</td>
 </tr>
 <tr><th scope="row">MegaMHC + MegaGate</th>
 <td>18.976 → <strong>15.045</strong></td>
 <td>211.9515 → <strong>207.199</strong></td>
+<td class="num"><strong>4.7525</strong></td>
 <td>20 次，另有紧凑段 20 次</td>
 <td>Prefill 有 40 对全量 mHC 和 Gate，同输入串联为 209.473</td>
 </tr>
