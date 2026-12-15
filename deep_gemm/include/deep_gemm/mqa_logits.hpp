@@ -1,7 +1,7 @@
 #pragma once
 
 #include <deep_gemm/ascend.hpp>
-#include <deep_gemm/mqa_topk_select.hpp>
+#include <deep_gemm/mqa_candidates.hpp>
 #include <deep_gemm/online_select.hpp>
 #include <deep_gemm/scheduler/mqa_logits.hpp>
 #include <deep_gemm/scheduler/paged_mqa_logits.hpp>
@@ -197,7 +197,7 @@ template <
     bool kUseAscendKVLayout,
     typename MakeScheduler, bool kSelect = false, bool kCompact = false,
     bool kRing = false, bool kOnline = false, uint32_t kQHTilesOverride = 0, bool kWideIndices = false,
-    bool kShortRing = false
+    bool kShortRing = false, uint32_t kCandidateBlock = 0
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -206,7 +206,8 @@ __aicore__ inline void mqa_logits_core_impl(
     __gm__ int16_t* sf_kv,
     gm_ptr<bfloat16_t, Major::K> weights,
     gm_ptr<bfloat16_t, Major::K> logits,
-    const MakeScheduler& make_scheduler, uint32_t topk = 0
+    const MakeScheduler& make_scheduler, uint32_t topk = 0,
+    __gm__ int32_t* candidates = nullptr, uint32_t block_topk = 0
 ) {
     constexpr bool kIsPaged = kPageSize != 0;
     // For 64-token pages, let AIV prefetch scales in parallel with AIC KV loads during online selection.
@@ -302,6 +303,17 @@ __aicore__ inline void mqa_logits_core_impl(
     using OnlineRow = mqa_online::RowFor<kWideIndices>;
     using OnlineScratch = mqa_online::ScratchFor<kWideIndices>;
     constexpr uint32_t kOnlineScratchOffset = kSelectionOffset + kLocalRows * sizeof(OnlineRow);
+    using CandidateRow = mqa_candidates::Row<kCandidateBlock>;
+    // Token finish waits for its MTE3 store. The block selector can then
+    // reuse that scratch for its positions, including on 64-token pages.
+    constexpr uint32_t kBlockPositions = kOnlineScratchOffset;
+    constexpr uint32_t kPositionBytes = mqa_topk::kMaxK * sizeof(uint16_t);
+    constexpr uint32_t kCandidateOffset = aligned(kOnlineScratchOffset +
+        (sizeof(OnlineScratch) > kPositionBytes ? sizeof(OnlineScratch) : kPositionBytes), 256u);
+    constexpr uint32_t kBlockPacked = kCandidateOffset + kLocalRows * sizeof(CandidateRow);
+    static_assert(!kCandidateBlock || (kOnline && kNumQTokensPerTile == 1 && SPLIT_KV == mqa_candidates::kTile));
+    static_assert(!kCandidateBlock || kBlockPacked + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes,
+                  "Candidate TopK exceeds UB");
     static_assert(!kOnline || kOnlineScratchOffset + sizeof(OnlineScratch) <= kUBBudgetBytes, "Online TopK exceeds UB");
     static_assert(!kCompact || kOnline || kPackedOffset + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes, "TopK rows exceed UB");
     static_assert(!kIsPaged or kSFIntraFlagBase + kNumKVStages <= 16, "Scale flag overflow");
@@ -771,9 +783,17 @@ __aicore__ inline void mqa_logits_core_impl(
                         const uint32_t start = scheduler.get_kv_token_begin(desc.q_idx + r);
                         const uint32_t begin = max(desc.kv_idx, start);
                         const uint32_t end = min(desc.kv_idx + desc.actual_kv, scheduler.get_kv_token_end(desc.q_idx + r));
-                        if (end > begin)
-                            mqa_online::consume<kWideIndices>(rows + local_tile * kNumQTokensPerTile + r, tmp, lines + r * SPLIT_KV,
-                                                begin - desc.kv_idx, end - begin, begin - start);
+                        if (end > begin) {
+                            const uint32_t local = local_tile * kNumQTokensPerTile + r;
+                            auto* line = lines + r * SPLIT_KV;
+                            mqa_online::consume<kWideIndices>(rows + local, tmp, line, begin - desc.kv_idx,
+                                                             end - begin, begin - start);
+                            if constexpr (kCandidateBlock) {
+                                auto* block_rows = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset);
+                                mqa_candidates::append<kCandidateBlock>(block_rows + local, line, begin - desc.kv_idx,
+                                    end - begin, begin - start, scheduler.get_kv_token_end(desc.q_idx + r) - start);
+                            }
+                        }
                     }
                 } else if constexpr (kCompact) {
                     auto* rows = reinterpret_cast<__ubuf__ uint16_t*>(kSelectionOffset);
@@ -937,6 +957,16 @@ __aicore__ inline void mqa_logits_core_impl(
                                 continue;
                         mqa_online::finish<kWideIndices>(rows + (tile / 2) * kNumQTokensPerTile + r, tmp,
                                            indices + static_cast<uint64_t>(q_idx) * logits.stride_outer);
+                        if constexpr (kCandidateBlock) {
+                            const auto begin = scheduler.get_kv_token_begin(q_idx);
+                            const auto end = scheduler.get_kv_token_end(q_idx);
+                            const auto count = end > begin ? ceil_div(end - begin, kCandidateBlock) : 0u;
+                            auto* block_rows = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset);
+                            mqa_topk::finish_row<true>(block_rows[tile / 2].keys,
+                                reinterpret_cast<__ubuf__ uint16_t*>(kBlockPositions),
+                                reinterpret_cast<__ubuf__ int32_t*>(kBlockPacked),
+                                candidates + static_cast<uint64_t>(q_idx) * block_topk, count, block_topk);
+                        }
                     }
                 }
             } else if constexpr (kCompact) {
@@ -1141,6 +1171,47 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
                              kSelect, kCompact, kCompact, kOnline, kSelect ? 4u : 0u, kOnline>(
             q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
     }
+}
+
+// A source row has two independent selections. Four query tiles leave room
+// for two rows of block maxima per vector core, including 256K contexts.
+template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock>
+__global__ __mix__(1, 2) void mqa_candidate_topk_impl(
+    uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
+    uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
+    __gm__ uint8_t* q, __gm__ uint8_t* kv, __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
+    __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
+    __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
+) {
+    asc_init();
+    if constexpr (kPageSize != 0) {
+        // The whole-row scheduler skips requests with no valid KV.
+        if ASCEND_IS_AIV {
+            auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
+            for (uint32_t i = 2 * block_idx + asc_get_sub_block_id(); i < num_q; i += 2 * kNumCores) {
+                if (!min(bounds[i], kv_length)) {
+                    mqa_topk::finish_row(nullptr, nullptr, packed, tokens + static_cast<uint64_t>(i) * 512, 0, 512);
+                    mqa_topk::finish_row<true>(nullptr, nullptr, packed, blocks + static_cast<uint64_t>(i) * block_topk,
+                                                0, block_topk);
+                }
+            }
+        }
+        sf_kv = reinterpret_cast<__gm__ int16_t*>(kv + kPageSize * 64);
+    }
+    const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
+        if constexpr (kPageSize == 0)
+            return MQALogitsScheduler<4, 512, kNumCores, true>(core_id, num_q, kv_length, bounds, ends_or_table, 32);
+        else
+            return PagedMQALogitsScheduler<4, 512, kPageSize, 32, true>(
+                core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length);
+    };
+    mqa_logits_core_impl<true, 32, 128, 512, 32, 2, 2, 4, kPageSize, false, decltype(make_scheduler),
+                         true, true, true, true, 4, true, false, kCandidateBlock>(
+        gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(q)},
+        gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(kv)}, sf_q, sf_kv,
+        gm_ptr<bfloat16_t>{weight_stride, reinterpret_cast<uintptr_t>(weights)},
+        gm_ptr<bfloat16_t>{512, reinterpret_cast<uintptr_t>(tokens)},
+        make_scheduler, 512, blocks, block_topk);
 }
 
 } // namespace deep_gemm

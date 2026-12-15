@@ -298,6 +298,25 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits_topk(
     return sparse_mqa_logits_forward<true>(q, kv, weights, metadata, num_max_sparse_blocks, sparse_block_kv, topk);
 }
 
+static uint32_t check_candidate_output(const std::optional<torch::Tensor>& blocks,
+                                       const torch::Tensor& q, uint32_t heads, uint32_t dim,
+                                       uint32_t max_length, uint32_t topk, uint32_t block_size) {
+    if (!blocks.has_value()) {
+        DJ_HOST_ASSERT(block_size == 0, "candidate_block_size requires candidate_blocks");
+        return 0;
+    }
+    DJ_HOST_ASSERT(q.scalar_type() == kPackedFP4 && heads == 32 && dim == 128 && topk == 512,
+                   "candidate MQA requires FP4, 32 heads, head_dim=128 and topk=512");
+    DJ_HOST_ASSERT((block_size == 8 || block_size == 16) && max_length <= 32768u * block_size,
+                   "candidate MQA supports block size 8/16 and up to 32768 blocks per row");
+    const auto& out = *blocks;
+    DJ_HOST_ASSERT(out.dim() == 2 && out.size(0) == q.size(0) && out.size(1) > 0 &&
+                   out.size(1) <= 4096 && out.size(1) % 8 == 0 && out.is_contiguous() &&
+                   out.scalar_type() == torch::kInt && out.device() == q.device(),
+                   "candidate_blocks must be contiguous int32 [Q, Kblocks] on Q's device, Kblocks multiple of 8");
+    return static_cast<uint32_t>(out.size(1));
+}
+
 template <bool kSelect>
 static torch::Tensor mqa_logits_forward(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
@@ -305,7 +324,8 @@ static torch::Tensor mqa_logits_forward(
     const torch::Tensor& weights,
     const torch::Tensor& cu_seq_len_k_start,
     const torch::Tensor& cu_seq_len_k_end,
-    uint32_t max_seqlen_k, uint32_t topk
+    uint32_t max_seqlen_k, uint32_t topk,
+    const std::optional<torch::Tensor>& candidate_blocks = std::nullopt, uint32_t candidate_block_size = 0
 ) {
     const auto& q_data = q.first;
     const auto& sf_q = q.second;
@@ -336,6 +356,8 @@ static torch::Tensor mqa_logits_forward(
                        and cu_seq_len_k_start.device() == q_data.device() and cu_seq_len_k_end.device() == q_data.device()
                        and sf_q.has_value() and sf_q->device() == q_data.device() and sf_kv.device() == q_data.device());
     }
+    const auto block_topk = check_candidate_output(candidate_blocks, q_data, num_heads, head_dim,
+                                                   max_seqlen_k, topk, candidate_block_size);
     const MQALogitsDesc desc = {
         .is_fp4 = is_fp4,
         .num_q_tokens = num_q_tokens,
@@ -388,6 +410,14 @@ static torch::Tensor mqa_logits_forward(
     if (num_q_tokens == 0)
         return logits;
 
+    if (block_topk) {
+        launch_mqa_candidate_topk(config, num_q_tokens, num_kv_tokens, 0, candidate_block_size, block_topk,
+                                  weights.stride(0), 0, 0, q_data.data_ptr(), kv_data.data_ptr(),
+                                  sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(), weights.data_ptr(),
+                                  cu_seq_len_k_start.data_ptr(), cu_seq_len_k_end.data_ptr(), nullptr,
+                                  logits.data_ptr(), candidate_blocks->data_ptr());
+        return logits;
+    }
     deep_gemm::launch_mqa_logits(desc, config, static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                  q_data.data_ptr(), kv_data.data_ptr(), sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(),
                                  weights.data_ptr(), logits.data_ptr(), cu_seq_len_k_start.data_ptr(),
@@ -412,9 +442,11 @@ static torch::Tensor fp8_fp4_mqa_logits_topk(
     const torch::Tensor& weights,
     const torch::Tensor& cu_seq_len_k_start,
     const torch::Tensor& cu_seq_len_k_end,
-    uint32_t max_seqlen_k, uint32_t topk
+    uint32_t max_seqlen_k, uint32_t topk,
+    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size
 ) {
-    return mqa_logits_forward<true>(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k, topk);
+    return mqa_logits_forward<true>(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k,
+                                    topk, candidate_blocks, candidate_block_size);
 }
 
 static torch::Tensor get_paged_mqa_logits_metadata(
@@ -448,7 +480,8 @@ static torch::Tensor paged_mqa_logits_forward(
     const torch::Tensor& schedule_meta,
     uint32_t max_context_len,
     const torch::Tensor& indices,
-    bool use_ascend_kv_layout, uint32_t topk
+    bool use_ascend_kv_layout, uint32_t topk,
+    const std::optional<torch::Tensor>& candidate_blocks = std::nullopt, uint32_t candidate_block_size = 0
 ) {
     const auto& q_data = q.first;
     const auto& sf_q = q.second;
@@ -488,6 +521,9 @@ static torch::Tensor paged_mqa_logits_forward(
                    fused_kv_cache.scalar_type() == torch::kByte);
     DJ_HOST_ASSERT(fused_kv_cache.stride(1) == head_dim_storage + sf_bytes and fused_kv_cache.stride(3) == 1 and
                    fused_kv_cache.stride(0) % sf_bytes == 0);
+    const auto block_topk = check_candidate_output(candidate_blocks, q_data, num_heads, head_dim,
+                                                   max_context_len, topk, candidate_block_size);
+    DJ_HOST_ASSERT(!block_topk || !use_ascend_kv_layout, "candidate MQA requires the logical page layout");
     const PagedMQALogitsDesc desc = {
         .is_fp4 = is_fp4,
         .num_q_tokens = num_q_tokens,
@@ -528,6 +564,14 @@ static torch::Tensor paged_mqa_logits_forward(
     if constexpr (kSelect)
         if (num_q_tokens == 0)
             return logits;
+    if (block_topk) {
+        launch_mqa_candidate_topk(config, num_q_tokens, max_context_len, page_size, candidate_block_size, block_topk,
+                                  weights.stride(0), block_table.stride(0), fused_kv_cache.stride(0), q_data.data_ptr(),
+                                  fused_kv_cache.data_ptr(), sf_q_view.data_ptr(), nullptr, weights.data_ptr(),
+                                  context_lens.data_ptr(), block_table.data_ptr(), indices.data_ptr(),
+                                  logits.data_ptr(), candidate_blocks->data_ptr());
+        return logits;
+    }
     deep_gemm::launch_paged_mqa_logits(desc, config, use_ascend_kv_layout,
                                        static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                        static_cast<uint32_t>(block_table.stride(0)),
@@ -552,11 +596,13 @@ static torch::Tensor fp8_fp4_paged_mqa_logits_topk(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q, const torch::Tensor& kv_cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
     const torch::Tensor& schedule_meta, uint32_t max_context_len, const torch::Tensor& indices,
-    uint32_t topk, bool use_ascend_kv_layout, bool sorted_index
+    uint32_t topk, bool use_ascend_kv_layout, bool sorted_index,
+    const std::optional<torch::Tensor>& candidate_blocks, uint32_t candidate_block_size
 ) {
     DJ_HOST_ASSERT(sorted_index, "paged MQA TopK currently requires sorted_index=True");
     return paged_mqa_logits_forward<true>(q, kv_cache, weights, context_lens, block_table, schedule_meta,
-                                          max_context_len, indices, use_ascend_kv_layout, topk);
+                                          max_context_len, indices, use_ascend_kv_layout, topk,
+                                          candidate_blocks, candidate_block_size);
 }
 
 static void register_apis(pybind11::module_& m) {
@@ -604,10 +650,16 @@ prepared by get_sparse_mqa_logits_metadata with the matching configuration.
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
           py::arg("max_seqlen_k"));
-    m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk,
+    m.attr("mqa_topk_supports_candidates") = true;
+    m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk, R"doc(
+Select sequence-local token positions. Optional candidate_blocks is a separate int32
+output for ascending block IDs, padded with -1. Each block uses its maximum BF16
+score and the last nonempty block always wins. Blocks start at the query's KV start.
+)doc",
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
-          py::arg("max_seqlen_k"), py::arg("topk"));
+          py::arg("max_seqlen_k"), py::arg("topk"),
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0);
     m.def("get_paged_mqa_logits_metadata", get_paged_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("num_heads"), py::arg("indices"));
     m.def("fp8_fp4_paged_mqa_logits", fp8_fp4_paged_mqa_logits,
@@ -623,10 +675,12 @@ must be in [0, max_context_len] and its logical pages must map to valid cache pa
 The int32 result has shape [Q, topk] with indices in ascending order. Ties at the
 cutoff favor earlier logical positions. Positions beyond the valid count contain
 2147483647. Supports 1 <= topk <= 4096, non-NaN scores and sorted_index=True.
+Optional candidate_blocks follows the same block selection rules as dense MQA.
 )doc",    py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"), py::arg("indices"), py::arg("topk"),
-          py::arg("use_ascend_kv_layout") = false, py::arg("sorted_index") = true);
+          py::arg("use_ascend_kv_layout") = false, py::arg("sorted_index") = true,
+          py::arg("candidate_blocks") = py::none(), py::arg("candidate_block_size") = 0);
 }
 
 } // namespace deep_gemm::attention_api

@@ -25,6 +25,33 @@ struct MQALogitsConfig {
     deep_jit::ascend::LaunchOptions launch_options;
 };
 
+// The source layer consumes token positions and publishes sequence-local block IDs.
+// Both outputs are produced by the same AIC/AIV launch.
+static void launch_mqa_candidate_topk(
+    const MQALogitsConfig& config, uint32_t rows, uint32_t num_kv_tokens,
+    uint32_t page_size, uint32_t block_size, uint32_t block_topk,
+    uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
+    void* q, void* kv, void* sf_q, void* sf_kv, void* weights,
+    void* ranges, void* ends_or_table, void* indices, void* tokens, void* blocks
+) {
+    const auto code = std::format(R"(
+#include <deep_gemm/mqa_logits.hpp>
+using namespace deep_gemm;
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&mqa_candidate_topk_impl<{}, {}, {}>);
+}}
+)", config.launch_options.num_blocks.value(), page_size, block_size);
+    constexpr auto name = "mqa_candidate_topk";
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load(name, code);
+        return;
+    }
+    const auto kernel = jit->compile(name, code);
+    jit->launch(kernel, config.launch_options, rows, num_kv_tokens, block_topk,
+                weight_stride, table_stride, page_stride,
+                q, kv, sf_q, sf_kv, weights, ranges, ends_or_table, indices, tokens, blocks);
+}
+
 static void launch_mqa_logits(
     const MQALogitsDesc& desc, const MQALogitsConfig& config,
     const uint32_t& weights_stride, const uint32_t& logits_stride,

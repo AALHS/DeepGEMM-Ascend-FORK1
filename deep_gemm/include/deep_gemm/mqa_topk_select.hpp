@@ -241,7 +241,7 @@ __aicore__ inline void stage_row(__ubuf__ uint16_t* row_keys, __ubuf__ bfloat16_
         stage_row_vf<false>(dst, src, count);
 }
 
-template <bool Select>
+template <bool Select, bool NegativePad = false>
 __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* positions,
                                  __ubuf__ int32_t* dst, uint32_t count, uint32_t k) {
     if constexpr (Select)
@@ -262,7 +262,7 @@ __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* pos
             const auto live = asc_update_mask_b16(valid);
             vector_uint16_t low_pad, high_pad;
             asc_duplicate_scalar(low_pad, uint16_t(0xffff), all);
-            asc_duplicate_scalar(high_pad, uint16_t(0x7fff), all);
+            asc_duplicate_scalar(high_pad, uint16_t(NegativePad ? 0xffff : 0x7fff), all);
             asc_select(pos, pos, low_pad, live);
             asc_select(high, zero, high_pad, live);
         }
@@ -275,13 +275,14 @@ __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* pos
     }
 }
 
+template <bool NegativePad = false>
 __aicore__ inline void finish_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_t* positions,
                                   __ubuf__ int32_t* packed, __gm__ int32_t* dst,
                                   uint32_t count, uint32_t k) {
     if (count > k)
         pack_row<true>(row_keys, positions, packed, count, k);
     else
-        pack_row<false>(row_keys, positions, packed, count, k);
+        pack_row<false, NegativePad>(row_keys, positions, packed, count, k);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
     const uint32_t bytes = k * sizeof(int32_t);
