@@ -173,6 +173,10 @@ Grouped GEMM for DeepSeek MoE experts (FP8×FP4, BF16 output). `#Groups` is the 
 | 8 | 4096 | 4096 | 4096 | 1356.5 | 861 | 180 |
 | 8 | 4096 | 4096 | 2048 | 681.0 | 858 | 179 |
 
+### Index_prolog
+
+[`deep_gemm.index_prolog`](docs/index_prolog/README.md) projects and quantizes the indexer queries, scales their head weights and updates the paged index-K cache in one mixed kernel. The query and compressed key counts can differ.
+
 ### MQA Logits
 
 MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rather than compute bound, saturating the FIX pipe at 99% utilization.

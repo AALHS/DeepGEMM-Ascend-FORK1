@@ -52,23 +52,28 @@ __aicore__ inline void project(__gm__ bfloat16_t* x, __gm__ bfloat16_t* wk, __gm
 
 // Two ready flags and two release flags connect each Cube with its own Vector subcores.
 // As in indexer_prologue_qw, FIX publishes BF16 to UB while the next tile is in flight.
-template <bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows>
+template <bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows, bool Fused>
 __aicore__ inline void project_and_store(
     __gm__ bfloat16_t* x, __gm__ bfloat16_t* wk, __gm__ bfloat16_t* gamma,
     __gm__ std::conditional_t<Pos64, int64_t, int32_t>* positions, __gm__ float* cos_sin,
     __gm__ int32_t* slots, __gm__ uint8_t* cache, uint32_t tokens, uint32_t page_size,
     uint64_t pages, uint64_t page_stride, uint64_t x_stride, uint64_t w_stride, uint64_t trig_stride,
-    float eps_hi, float eps_lo) {
+    float eps_hi, float eps_lo, uint32_t rank, uint32_t blocks) {
     constexpr uint32_t m = aligned(Rows, 16u), n = 128, h = 512, k = 128;
     constexpr uint32_t half = Rows >= 32 ? Rows / 2 : Rows;
-    constexpr ub_ptr<bfloat16_t> projected(half, n);
-    const uint32_t step = get_block_num() * Rows;
+    // In full-wave prefill, W and Q may publish low-UB scores while the
+    // vector subcores are still consuming their single upper-UB K tile.
+    constexpr bool ahead = Rows == 64 || Rows == 128;
+    constexpr uint32_t ready_base = ahead ? 4 : 0;
+    constexpr ub_ptr<bfloat16_t> projected(half, n, ahead ? 128 * 1024 : 0);
+    const uint32_t step = blocks * Rows;
     if DG_IS_AIC {
         constexpr l1_ptr<bfloat16_t> a1(m, h), b1(n, h, a1.offset(2));
         constexpr l0a_ptr<bfloat16_t> a0(m, k);
         constexpr l0b_ptr<bfloat16_t> b0(n, k);
         constexpr l0c_ptr<float> c0(m, n);
-        static_assert(b1.offset(1) <= L1SizeBytes && b0.offset(2) <= L0BSizeBytes);
+        static_assert(b1.offset(1) <= L1SizeBytes && a0.offset(2) <= L0ASizeBytes &&
+                      b0.offset(2) <= L0BSizeBytes && c0.offset(2) <= L0CSizeBytes);
         constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> a_free{0};
         constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> a_ready{0};
         constexpr PipeEvent<PIPE_M, PIPE_MTE1> l0_free{0};
@@ -78,7 +83,7 @@ __aicore__ inline void project_and_store(
         notify<PIPE_MTE1, PIPE_MTE2, 2>(a_free);
         notify<PIPE_M, PIPE_MTE1, 2>(l0_free);
         uint32_t sequence = 0;
-        for (uint32_t row = block_idx * Rows; row < tokens; row += step, ++sequence) {
+        for (uint32_t row = rank * Rows; row < tokens; row += step, ++sequence) {
             const uint32_t slot = sequence & 1, live = min(Rows, tokens - row);
             wait(a_free, slot);
             copy_gm_to_l1(a1[slot], input.index(row, 0), live, h);
@@ -120,14 +125,17 @@ __aicore__ inline void project_and_store(
                 if constexpr (Rows >= 32)
                     wait_intra_block(PIPE_FIX, 1, 2 + slot);
             }
-            copy_l0c_to_ub(projected[slot], c0[slot], min(half, live), n, asc_dual_dst_mode::DUAL_DST_DISABLE,
+            // Export both complete halves before W reuses L0C, including
+            // padding on the final K tile. Each BF16 cast has one destination.
+            const uint32_t transfer = ahead ? m : live;
+            copy_l0c_to_ub(projected[slot], c0[slot], min(half, transfer), n, asc_dual_dst_mode::DUAL_DST_DISABLE,
                            Rows < 32 ? slot : 0);
-            set_intra_block(PIPE_FIX, Rows < 32 ? slot : 0, slot);
+            set_intra_block(PIPE_FIX, Rows < 32 ? slot : 0, ready_base + slot);
             if constexpr (Rows >= 32) {
-                if (live > half)
-                    copy_l0c_to_ub(projected[slot], c0[slot].offset_nz_m(half), live - half, n,
+                if (transfer > half)
+                    copy_l0c_to_ub(projected[slot], c0[slot].offset_nz_m(half), transfer - half, n,
                                    asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
-                set_intra_block(PIPE_FIX, 1, slot);
+                set_intra_block(PIPE_FIX, 1, ready_base + slot);
             }
         }
         wait<PIPE_M, PIPE_MTE1, 2>(l0_free);
@@ -136,29 +144,30 @@ __aicore__ inline void project_and_store(
         const uint32_t sub = asc_get_sub_block_id();
         // On Decode, alternate whole tiles between the two AIVs. Both can prepare
         // metadata before FIX signals that their own projection is ready.
-        if (Rows < 32 && block_idx * Rows + sub * step >= tokens)
+        if (Rows < 32 && rank * Rows + sub * step >= tokens)
             return;
         using Pos = std::conditional_t<Pos64, int64_t, int32_t>;
-        constexpr ub_ptr<bfloat16_t> weight(1, n, projected.offset(2));
+        constexpr ub_ptr<bfloat16_t> weight(1, n, projected.offset(ahead ? 1 : 2));
         constexpr ub_ptr<float> table(half, Dr, weight.offset(1));
         constexpr ub_ptr<uint8_t> data(half, 64, table.offset(1)), scales(half, 32, data.offset(1));
         constexpr ub_ptr<Pos> pos(1, aligned(half, 8u), scales.offset(1));
         constexpr ub_ptr<int32_t> local(1, aligned(half, 8u), pos.offset(1));
-        constexpr ub_ptr<int32_t> suffix(1, Rows < 32 ? 256 : 8192, local.offset(1));
+        constexpr ub_ptr<int32_t> suffix(1, Rows < 32 ? 256 : ahead ? 4096 : 8192, local.offset(1));
         constexpr ub_ptr<uint32_t> seen(1, Rows < 32 ? 8 : 8192, suffix.offset(1));
         constexpr ub_ptr<uint32_t> collision(1, 8, seen.offset(1));
-        static_assert(collision.offset(1) <= UBSizeBytes);
+        static_assert(collision.offset(1) <= UBSizeBytes - 8 * 1024);
         const uint64_t limit = pages * page_size;
         const uint32_t max_slot = limit < 0x80000000ull ? uint32_t(limit) : 0x80000000u;
         asc_copy_gm2ub_align(weight.ptr(), gamma, n * sizeof(bfloat16_t));
         uint32_t sequence = 0;
-        for (uint32_t row = block_idx * Rows; row < tokens; row += step, ++sequence) {
+        for (uint32_t row = rank * Rows; row < tokens; row += step, ++sequence) {
             const uint32_t slot = sequence & 1;
             if (Rows < 32 && slot != sub)
                 continue;
             const uint32_t first = Rows < 32 ? row : row + sub * half;
             const uint32_t live = first < tokens ? min(half, tokens - first) : 0;
             const uint32_t stop = first + live, tail = stop < tokens ? tokens - stop : 0;
+            bool all_valid = true;
             if (live) {
                 asc_copy_gm2ub_align(local.ptr(), slots + first, live * sizeof(int32_t));
                 asc_copy_gm2ub_align(pos.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(positions + first),
@@ -174,6 +183,8 @@ __aicore__ inline void project_and_store(
                                              Dr * sizeof(float));
                         if constexpr (Rows >= 32)
                             seen.ptr()[dest & 8191u] = 0;
+                    } else if constexpr (Fused) {
+                        all_valid = false;
                     }
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -188,10 +199,26 @@ __aicore__ inline void project_and_store(
                     }
                 }
             }
-            wait_intra_block(PIPE_V, sub, slot);
-            if (live)
+            wait_intra_block(PIPE_V, sub, ready_base + slot);
+            if (live && all_valid) {
                 finish_rows<Dr, NeoX>(projected[slot].ptr(), weight.ptr(), table.ptr(), data.ptr(),
                                       scales.template ptr<uint32_t>(), eps_hi, eps_lo, live);
+            } else if constexpr (Fused) {
+                // Invalid slots have no table row. Issue only contiguous valid runs.
+                uint32_t i = 0;
+                while (i < live) {
+                    if (uint32_t(local.ptr()[i]) >= max_slot) {
+                        ++i;
+                        continue;
+                    }
+                    const uint32_t begin = i++;
+                    while (i < live && uint32_t(local.ptr()[i]) < max_slot)
+                        ++i;
+                    finish_rows<Dr, NeoX>(projected[slot].ptr() + begin * n, weight.ptr(), table.ptr() + begin * Dr,
+                                          data.ptr() + begin * 64, scales.template ptr<uint32_t>() + begin * 8,
+                                          eps_hi, eps_lo, i - begin);
+                }
+            }
             if (row + 2 * step < tokens)
                 asc_sync_intra_arrive(PIPE_V, 2 + slot);
             if (live) {
@@ -236,21 +263,22 @@ __aicore__ inline void project_and_store(
     }
 }
 
-template <uint32_t H, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows>
-__global__ __mix__(1, 2) void kernel(
+template <uint32_t H, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows, bool Fused = false>
+__aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ bfloat16_t* wk, __gm__ bfloat16_t* gamma,
     __gm__ std::conditional_t<Pos64, int64_t, int32_t>* positions, __gm__ float* cos_sin,
     __gm__ int32_t* slots, __gm__ uint8_t* cache, __gm__ bfloat16_t* projected,
     uint32_t tokens, uint32_t page_size, uint64_t pages, uint64_t page_stride,
-    uint64_t x_stride, uint64_t w_stride, uint64_t trig_stride, float eps_hi, float eps_lo) {
-    asc_init();
+    uint64_t x_stride, uint64_t w_stride, uint64_t trig_stride, float eps_hi, float eps_lo,
+    uint32_t rank, uint32_t cores) {
     if constexpr (Rows != 0) {
-        static_assert(H == 512 && (Rows == 2 || Rows == 32));
-        project_and_store<NZ, Pos64, Dr, NeoX, Rows>(x, wk, gamma, positions, cos_sin, slots, cache, tokens, page_size,
-                                                     pages, page_stride, x_stride, w_stride, trig_stride, eps_hi, eps_lo);
+        static_assert(H == 512 && (Rows <= 8 || Rows == 32 || Rows == 64 || Rows == 128));
+        project_and_store<NZ, Pos64, Dr, NeoX, Rows, Fused>(
+            x, wk, gamma, positions, cos_sin, slots, cache, tokens, page_size, pages, page_stride,
+            x_stride, w_stride, trig_stride, eps_hi, eps_lo, rank, cores);
         return;
     }
-    const uint32_t cores = get_block_num();
+    // The GM fallback always participates with the entire physical grid.
     if DG_IS_AIC {
         asc_set_mmad_direction_n();
         for (uint32_t row = block_idx * 16; row < tokens; row += cores * 16)
@@ -303,6 +331,19 @@ __global__ __mix__(1, 2) void kernel(
             asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID1);
         }
     }
+}
+
+template <uint32_t H, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows>
+__global__ __mix__(1, 2) void kernel(
+    __gm__ bfloat16_t* x, __gm__ bfloat16_t* wk, __gm__ bfloat16_t* gamma,
+    __gm__ std::conditional_t<Pos64, int64_t, int32_t>* positions, __gm__ float* cos_sin,
+    __gm__ int32_t* slots, __gm__ uint8_t* cache, __gm__ bfloat16_t* projected,
+    uint32_t tokens, uint32_t page_size, uint64_t pages, uint64_t page_stride,
+    uint64_t x_stride, uint64_t w_stride, uint64_t trig_stride, float eps_hi, float eps_lo) {
+    asc_init();
+    run<H, NZ, Pos64, Dr, NeoX, Rows>(x, wk, gamma, positions, cos_sin, slots, cache, projected,
+                                      tokens, page_size, pages, page_stride, x_stride, w_stride, trig_stride,
+                                      eps_hi, eps_lo, block_idx, get_block_num());
 }
 
 } // namespace deep_gemm::index_k

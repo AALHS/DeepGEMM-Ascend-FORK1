@@ -12,14 +12,12 @@
 
 namespace deep_gemm::index_k {
 
-static torch::Tensor index_prolog_k(
+static bool validate(
     const torch::Tensor& latent, const torch::Tensor& wk, const torch::Tensor& norm_weight,
     const torch::Tensor& positions, const torch::Tensor& cos_sin, const torch::Tensor& slots,
-    const torch::Tensor& cache, double eps, bool is_neox) {
+    const torch::Tensor& cache, double eps) {
     const auto device = latent.device();
     const bool meta = latent.is_meta() && runtime->get_dry_run();
-    DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1);
-    const c10::OptionalDeviceGuard guard(meta ? std::nullopt : std::optional(device));
     for (const auto* t : {&wk, &norm_weight, &positions, &cos_sin, &slots, &cache})
         DJ_HOST_ASSERT(t->device() == device);
     DJ_HOST_ASSERT(latent.dim() == 2 && latent.scalar_type() == torch::kBFloat16 && latent.stride(1) == 1);
@@ -55,6 +53,20 @@ static torch::Tensor index_prolog_k(
             DJ_HOST_ASSERT((fmt == ACL_FORMAT_ND || fmt == ACL_FORMAT_NCHW || fmt == ACL_FORMAT_NHWC) && wk.stride(1) == 1);
         }
     }
+    return nz;
+}
+
+static torch::Tensor index_prolog_k(
+    const torch::Tensor& latent, const torch::Tensor& wk, const torch::Tensor& norm_weight,
+    const torch::Tensor& positions, const torch::Tensor& cos_sin, const torch::Tensor& slots,
+    const torch::Tensor& cache, double eps, bool is_neox) {
+    const auto device = latent.device();
+    const bool meta = latent.is_meta() && runtime->get_dry_run();
+    DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1);
+    const c10::OptionalDeviceGuard guard(meta ? std::nullopt : std::optional(device));
+    const bool nz = validate(latent, wk, norm_weight, positions, cos_sin, slots, cache, eps);
+    const int64_t t = latent.size(0), h = latent.size(1), dr = cos_sin.size(1);
+    const int64_t pages = cache.size(0), b = cache.size(1);
     if (t == 0)
         return cache;
     // Two-row Decode tiles spread small batches across Cubes. Larger tiles amortize

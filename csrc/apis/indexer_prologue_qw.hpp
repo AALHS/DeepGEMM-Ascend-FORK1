@@ -9,16 +9,28 @@
 
 namespace deep_gemm::ipqw {
 
-static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> indexer_prologue_qw(
+struct Prepared {
+    torch::Tensor x, qr, qr_sf, wqb_sf, sin, cos, q_result, sf_result, w_result;
+
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> finish(
+        const std::optional<torch::Tensor>& q, const std::optional<torch::Tensor>& descale_q,
+        const std::optional<torch::Tensor>& w) const {
+        // Match the public out= semantics for strided destinations and input/output aliases.
+        if (q) q->copy_(q_result);
+        if (descale_q) descale_q->copy_(sf_result);
+        if (w) w->copy_(w_result);
+        return {q.value_or(q_result), descale_q.value_or(sf_result), w.value_or(w_result)};
+    }
+};
+
+static Prepared prepare(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
-    const torch::Tensor& rope_cos, float softmax_scale, const std::optional<torch::Tensor>& q,
+    const torch::Tensor& rope_cos, const std::optional<torch::Tensor>& q,
     const std::optional<torch::Tensor>& descale_q, const std::optional<torch::Tensor>& w) {
     constexpr int64_t hidden = 5120, rank = 1280, heads = 32, dim = 128, rope = 64;
     const auto device = qr.device();
     const bool meta = qr.is_meta() && runtime->get_dry_run();
-    DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1, "indexer_prologue_qw requires an NPU");
-    const c10::OptionalDeviceGuard guard(meta ? std::nullopt : std::optional(device));
     DJ_HOST_ASSERT(qr.dim() == 2 && qr.size(1) == rank && qr.element_size() == 1);
     const int64_t t = qr.size(0);
     DJ_HOST_ASSERT(t >= 1 && t <= 262144, "T must be in [1, 262144]");
@@ -70,14 +82,24 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> indexer_prologue_
     auto q_result = output(q, {t, heads, dim / 2}, torch::kByte);
     auto sf_result = output(descale_q, {t, heads, dim / 64, 2}, torch::kByte);
     auto w_result = output(w, {t, heads}, torch::kFloat);
+    return {x_data, qr_data, qr_sf, wqb_sf, sin, cos, q_result, sf_result, w_result};
+}
+
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> indexer_prologue_qw(
+    const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
+    const torch::Tensor& rope_cos, float softmax_scale, const std::optional<torch::Tensor>& q,
+    const std::optional<torch::Tensor>& descale_q, const std::optional<torch::Tensor>& w) {
+    const auto device = qr.device();
+    const bool meta = qr.is_meta() && runtime->get_dry_run();
+    DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1, "indexer_prologue_qw requires an NPU");
+    const c10::OptionalDeviceGuard guard(meta ? std::nullopt : std::optional(device));
+    const auto a = prepare(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, w);
     const auto addr = [meta](const torch::Tensor& v) -> void* { return meta ? nullptr : v.data_ptr(); };
-    launch_indexer_prologue_qw(addr(x_data), addr(qr_data), addr(wqb), addr(ww), addr(qr_sf), addr(wqb_sf),
-                               addr(sin), addr(cos), addr(q_result), addr(sf_result), addr(w_result), t, softmax_scale);
-    // Match the public out= semantics for strided destinations and input/output aliases.
-    if (q) q->copy_(q_result);
-    if (descale_q) descale_q->copy_(sf_result);
-    if (w) w->copy_(w_result);
-    return {q.value_or(q_result), descale_q.value_or(sf_result), w.value_or(w_result)};
+    launch_indexer_prologue_qw(addr(a.x), addr(a.qr), addr(wqb), addr(ww), addr(a.qr_sf), addr(a.wqb_sf),
+                               addr(a.sin), addr(a.cos), addr(a.q_result), addr(a.sf_result), addr(a.w_result),
+                               qr.size(0), softmax_scale);
+    return a.finish(q, descale_q, w);
 }
 
 static void register_apis(pybind11::module_& m) {

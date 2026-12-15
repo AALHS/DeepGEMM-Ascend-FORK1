@@ -17,6 +17,7 @@
 #include "apis/mega_compressor.hpp"
 #include "apis/indexer_prologue_qw.hpp"
 #include "apis/index_prolog_k.hpp"
+#include "apis/index_prolog.hpp"
 #include "apis/experimental.hpp"
 
 #pragma GCC diagnostic push
@@ -49,6 +50,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::mega_compressor::register_apis(m);
     deep_gemm::ipqw::register_apis(m);
     deep_gemm::index_k::register_apis(m);
+    deep_gemm::index_prolog::register_apis(m);
     deep_jit::register_python_api(m, deep_gemm::jit);
 
     // Register experimental kernels

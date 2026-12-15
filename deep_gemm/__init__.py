@@ -75,6 +75,7 @@ from ._C import (
     # Attention kernels
     indexer_prologue_qw,
     index_prolog_k,
+    index_prolog,
     fp8_fp4_mqa_logits,
     fp8_fp4_mqa_logits_topk,
     get_paged_mqa_logits_metadata,
@@ -90,6 +91,8 @@ from ._C import (
     transform_sf_into_required_layout,
     transform_k_grouped_sf_into_required_layout,
 )
+
+Index_prolog = index_prolog
 
 # Public sparse APIs live in deep_gemm: the non-paged functions are re-exported above.
 # Paged wrappers below own configuration and FIRST/REUSE state; their underscored _C

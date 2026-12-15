@@ -263,17 +263,14 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
     sequence = 0;
 }
 
-template <uint32_t kBlockM>
-__global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr,
-                                                       __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
-                                                       __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb,
-                                                       __gm__ float* rope_sin, __gm__ float* rope_cos,
-                                                       __gm__ uint8_t* q, __gm__ uint8_t* descale_q, __gm__ float* w,
-                                                       uint32_t tokens, float softmax_scale) {
+template <uint32_t kBlockM, bool kWFirst = false>
+__aicore__ inline void run(
+    __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
+    __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
+    __gm__ uint8_t* q, __gm__ uint8_t* descale_q, __gm__ float* w, uint32_t tokens, float softmax_scale) {
     static_assert(kBlockM == 64);
     constexpr uint32_t kHeads = 32;
     constexpr uint32_t kQRows = 2 * kBlockM;
-    asc_init();
     uint32_t sequence = 0;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     // A 128-row W tile halves duplicate weights once all cores can own a full tile.
@@ -313,6 +310,11 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
         }
         ++sequence;
     };
+    if constexpr (kWFirst) {
+        // Exactly one 128-row W tile per block. Its release flags are
+        // consumed by the second Q pair when FIX reuses score slot 0.
+        run_tile(std::false_type{}, block_idx * kQRows, 0, kQRows, true);
+    }
     // With one token tile, 16 cores each project a distinct pair of Q heads.
     // Other cores compute disjoint W row ranges during the Q projection.
     const bool concurrent = tokens <= kQRows && get_block_num() >= 24;
@@ -336,7 +338,7 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
     }
     const uint32_t w_rows = tokens <= 128 ? 16u : wide_w ? kQRows : kBlockM;
     const uint32_t w_begin = concurrent ? 16u : 0u;
-    if (block_idx >= w_begin) {
+    if (!kWFirst && block_idx >= w_begin) {
         const uint32_t first = (block_idx - w_begin) * w_rows;
         const uint32_t stride = (get_block_num() - w_begin) * w_rows;
         for (uint32_t start = first; start < tokens; start += stride)
@@ -349,6 +351,18 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
             wait_intra_block(PIPE_FIX, 1, 2 + (i & 1));
         }
     }
+}
+
+template <uint32_t kBlockM>
+__global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr,
+                                                       __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
+                                                       __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb,
+                                                       __gm__ float* rope_sin, __gm__ float* rope_cos,
+                                                       __gm__ uint8_t* q, __gm__ uint8_t* descale_q, __gm__ float* w,
+                                                       uint32_t tokens, float softmax_scale) {
+    asc_init();
+    run<kBlockM>(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, w,
+                 tokens, softmax_scale);
 }
 
 } // namespace deep_gemm::ipqw
