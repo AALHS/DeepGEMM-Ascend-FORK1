@@ -56,6 +56,7 @@ template <uint32_t Block>
 struct alignas(32) Row {
     uint16_t keys[kMaxBlocks];
     uint16_t tile[kTile];
+    mqa_topk::PageOrder order;  // Reused for blocks after token selection finishes.
 };
 
 // A split can straddle a sequence-local block when ks is unaligned.
@@ -64,10 +65,17 @@ template <uint32_t Block>
 __aicore__ inline void append(__ubuf__ Row<Block>* row, __ubuf__ bfloat16_t* line,
                               uint32_t offset, uint32_t length, uint32_t base, uint32_t total) {
     ascendc_assert(total <= Block * kMaxBlocks, "candidate row exceeds declared maximum");
+    // The reduction already emitted BF16 order keys for both selectors.
+    // Consume a complete tile in place. Only split blocks need staging.
+    if (!offset && !(base % kTile) && (length == kTile || base + length == total)) {
+        reduce_tile<Block>(reinterpret_cast<__ubuf__ uint16_t*>(line), row->keys + base / Block,
+                           length, base + length == total);
+        return;
+    }
     while (length) {
         const uint32_t used = base % kTile;
         const uint32_t n = min(kTile - used, length);
-        mqa_topk::stage_row(row->tile, line, offset, n, used);
+        mqa_topk::stage_row<true>(row->tile, line, offset, n, used);
         if (used + n == kTile || base + n == total)
             reduce_tile<Block>(row->tile, row->keys + (base - used) / Block, used + n, base + n == total);
         offset += n;

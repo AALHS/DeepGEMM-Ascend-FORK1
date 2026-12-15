@@ -1,6 +1,6 @@
 #pragma once
 
-#include <deep_gemm/ascend.hpp>
+#include <deep_gemm/mqa_page_order.hpp>
 
 namespace deep_gemm {
 namespace mqa_topk {
@@ -103,8 +103,10 @@ __simd_callee__ inline void histogram(__ubuf__ uint16_t* keys, uint32_t count,
     }
 }
 
+template <bool Permuted = false, bool Blocks = false>
 __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ uint16_t* positions,
-                                             uint32_t count, uint32_t k) {
+                                             uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr,
+                                             __ubuf__ uint16_t* lows = nullptr, __ubuf__ uint16_t* highs = nullptr) {
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t lo, hi, rank, upper, lower, preceding, equal_quota, pivot, one, zero;
     vector_uint8_t prefix, unused;
@@ -123,6 +125,15 @@ __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ ui
     asc_shiftleft_scalar(pivot, upper, int16_t(8), all);
     asc_or(pivot, pivot, lower, all);
 
+    vector_uint16_t last_page;
+    if constexpr (Permuted) {
+        tie_histogram<Blocks>(src, count, order, lows, highs, pivot, lo, hi);
+        find_digit(last_page, preceding, lo, hi, equal_quota);
+        if constexpr (!Blocks)
+            asc_storealign_1st(&order->cutoff, last_page);
+        asc_sub(equal_quota, equal_quota, preceding, all);
+    }
+
     vector_store_unalign state;
     auto* out = positions;
     vector_uint16_t position, equal_seen = zero;
@@ -137,6 +148,17 @@ __simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ ui
         asc_loadalign(key, src + off);
         asc_lt(better, key, pivot, active);
         asc_eq(equal, key, pivot, active);
+        if constexpr (Permuted) {
+            // All ties on earlier pages win. Within the cutoff page the
+            // physical order is already stable, even after online compaction.
+            vector_uint16_t page;
+            vector_bool earlier, boundary;
+            page_priority<Blocks>(page, order, lows, highs, off, active);
+            asc_lt(earlier, page, last_page, equal);
+            asc_or(better, better, earlier, active);
+            asc_eq(boundary, page, last_page, equal);
+            equal = boundary;
+        }
         asc_unsqueeze(scan, equal);
         vadd(scan, scan, one, equal, MODE_MERGING);
         asc_add(scan, scan, equal_seen, all);
@@ -193,7 +215,7 @@ __simd_vf__ inline void pack_result(__ubuf__ uint16_t* bank, __ubuf__ int32_t* o
     asc_mem_bar(VST_VLD);
 }
 
-template <bool Aligned>
+template <bool Aligned, bool InputKeys = false>
 __simd_vf__ inline void stage_row_vf(__ubuf__ uint16_t* dst, __ubuf__ uint16_t* src, uint32_t count) {
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t flip, zero;
@@ -212,9 +234,13 @@ __simd_vf__ inline void stage_row_vf(__ubuf__ uint16_t* dst, __ubuf__ uint16_t* 
             asc_loadalign(bits, src + off);
         else
             asc_loadunalign_postupdate(bits, load_state, src, kLanes);
-        asc_lt_scalar(negative, reinterpret_cast<vector_int16_t&>(bits), int16_t(0), all);
-        asc_select(transform, zero, flip, negative);
-        asc_xor(key, bits, transform, all);
+        if constexpr (InputKeys) {
+            key = bits;
+        } else {
+            asc_lt_scalar(negative, reinterpret_cast<vector_int16_t&>(bits), int16_t(0), all);
+            asc_select(transform, zero, flip, negative);
+            asc_xor(key, bits, transform, all);
+        }
         if constexpr (Aligned) {
             asc_storealign(dst + off, key, asc_update_mask_b16(remaining));
         } else {
@@ -227,6 +253,7 @@ __simd_vf__ inline void stage_row_vf(__ubuf__ uint16_t* dst, __ubuf__ uint16_t* 
     asc_mem_bar(VST_VLD);
 }
 
+template <bool InputKeys = false>
 __aicore__ inline void stage_row(__ubuf__ uint16_t* row_keys, __ubuf__ bfloat16_t* line,
                                  uint32_t offset, uint32_t count, uint32_t relative_base) {
     if (count == 0)
@@ -236,16 +263,16 @@ __aicore__ inline void stage_row(__ubuf__ uint16_t* row_keys, __ubuf__ bfloat16_
     // Both line and row_keys are 32-byte aligned. An unaligned lower sequence
     // bound may leave either end of the compacted row off that alignment.
     if (((offset | relative_base) & 15u) == 0)
-        stage_row_vf<true>(dst, src, count);
+        stage_row_vf<true, InputKeys>(dst, src, count);
     else
-        stage_row_vf<false>(dst, src, count);
+        stage_row_vf<false, InputKeys>(dst, src, count);
 }
 
-template <bool Select, bool NegativePad = false>
+template <bool Select, bool NegativePad = false, bool Permuted = false>
 __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* positions,
-                                 __ubuf__ int32_t* dst, uint32_t count, uint32_t k) {
+                                 __ubuf__ int32_t* dst, uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr) {
     if constexpr (Select)
-        select_positions(keys, positions, count, k);
+        select_positions<Permuted, true>(keys, positions, count, k, order);
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t zero;
     asc_duplicate_scalar(zero, uint16_t(0), all);
@@ -275,14 +302,19 @@ __simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* pos
     }
 }
 
-template <bool NegativePad = false>
+template <bool NegativePad = false, bool MatchPages = false>
 __aicore__ inline void finish_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_t* positions,
                                   __ubuf__ int32_t* packed, __gm__ int32_t* dst,
-                                  uint32_t count, uint32_t k) {
-    if (count > k)
+                                  uint32_t count, uint32_t k, __ubuf__ PageOrder* order = nullptr) {
+    const uint32_t warmup = k <= 512 ? 2u : (k <= 1024 ? 3u : 4u);
+    if (MatchPages && count > warmup * 2048) {
+        build_page_order(order, row_keys, count, warmup);
+        pack_row<true, NegativePad, true>(row_keys, positions, packed, count, k, order);
+    } else if (count > k) {
         pack_row<true>(row_keys, positions, packed, count, k);
-    else
+    } else {
         pack_row<false, NegativePad>(row_keys, positions, packed, count, k);
+    }
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
     const uint32_t bytes = k * sizeof(int32_t);

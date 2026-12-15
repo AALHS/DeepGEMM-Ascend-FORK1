@@ -772,7 +772,8 @@ __aicore__ inline void mqa_logits_core_impl(
                     }
                 }
                 for (uint32_t q_token_idx = 0; q_token_idx < desc.num_q_tokens_in_tile;)
-                    q_token_idx += mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV>(
+                    q_token_idx += mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV,
+                                                              kCandidateBlock ? SPLIT_KV : 0u>(
                         ub_accum[slot].ptr(), weight, lines + q_token_idx * SPLIT_KV,
                         q_token_idx, desc.num_q_tokens_in_tile, desc.issued_n, reversed_pairs);
                 if constexpr (kOnline) {
@@ -786,12 +787,25 @@ __aicore__ inline void mqa_logits_core_impl(
                         if (end > begin) {
                             const uint32_t local = local_tile * kNumQTokensPerTile + r;
                             auto* line = lines + r * SPLIT_KV;
-                            mqa_online::consume<kWideIndices>(rows + local, tmp, line, begin - desc.kv_idx,
-                                                             end - begin, begin - start);
                             if constexpr (kCandidateBlock) {
-                                auto* block_rows = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset);
-                                mqa_candidates::append<kCandidateBlock>(block_rows + local, line, begin - desc.kv_idx,
-                                    end - begin, begin - start, scheduler.get_kv_token_end(desc.q_idx + r) - start);
+                                auto* row = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset) + local;
+                                const uint32_t total = scheduler.get_kv_token_end(desc.q_idx + r) - start;
+                                if (total > 4096) {
+                                    // The seed is still at the front of the bank until the first
+                                    // compaction. Build once, even for an unaligned one-token head.
+                                    if (begin - start <= 1024 && end - start > 1024)
+                                        mqa_topk::build_page_order(&row->order, rows[local].keys, total, 2);
+                                    mqa_online::consume<kWideIndices, true, true>(rows + local, tmp, line,
+                                        begin - desc.kv_idx, end - begin, begin - start, &row->order);
+                                } else {
+                                    mqa_online::consume<kWideIndices, false, true>(rows + local, tmp, line,
+                                        begin - desc.kv_idx, end - begin, begin - start);
+                                }
+                                mqa_candidates::append<kCandidateBlock>(row, line, begin - desc.kv_idx,
+                                    end - begin, begin - start, total);
+                            } else {
+                                mqa_online::consume<kWideIndices>(rows + local, tmp, line, begin - desc.kv_idx,
+                                                                 end - begin, begin - start);
                             }
                         }
                     }
@@ -955,17 +969,23 @@ __aicore__ inline void mqa_logits_core_impl(
                         if constexpr (kIsPaged)
                             if (!scheduler.get_kv_token_end(q_idx))
                                 continue;
-                        mqa_online::finish<kWideIndices>(rows + (tile / 2) * kNumQTokensPerTile + r, tmp,
-                                           indices + static_cast<uint64_t>(q_idx) * logits.stride_outer);
+                        auto* token_row = rows + (tile / 2) * kNumQTokensPerTile + r;
+                        auto* dst = indices + static_cast<uint64_t>(q_idx) * logits.stride_outer;
                         if constexpr (kCandidateBlock) {
                             const auto begin = scheduler.get_kv_token_begin(q_idx);
                             const auto end = scheduler.get_kv_token_end(q_idx);
                             const auto count = end > begin ? ceil_div(end - begin, kCandidateBlock) : 0u;
-                            auto* block_rows = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset);
-                            mqa_topk::finish_row<true>(block_rows[tile / 2].keys,
+                            auto* row = reinterpret_cast<__ubuf__ CandidateRow*>(kCandidateOffset) + tile / 2;
+                            if (end > begin && end - begin > 4096)
+                                mqa_online::finish<kWideIndices, true>(token_row, tmp, dst, &row->order);
+                            else
+                                mqa_online::finish<kWideIndices>(token_row, tmp, dst);
+                            mqa_topk::finish_row<true, true>(row->keys,
                                 reinterpret_cast<__ubuf__ uint16_t*>(kBlockPositions),
                                 reinterpret_cast<__ubuf__ int32_t*>(kBlockPacked),
-                                candidates + static_cast<uint64_t>(q_idx) * block_topk, count, block_topk);
+                                candidates + static_cast<uint64_t>(q_idx) * block_topk, count, block_topk, &row->order);
+                        } else {
+                            mqa_online::finish<kWideIndices>(token_row, tmp, dst);
                         }
                     }
                 }

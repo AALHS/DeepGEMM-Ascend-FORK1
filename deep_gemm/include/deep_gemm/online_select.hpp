@@ -62,10 +62,16 @@ __simd_vf__ inline void reset(__ubuf__ RowFor<Wide>* row) {
 
 // select_positions returns exactly k positions, including the quota of scores
 // equal to the boundary. Their worst key is the safe cutoff for later tiles.
-template <bool Wide>
-__simd_callee__ inline void compact(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp, uint32_t count) {
+template <bool Wide, bool MatchPages = false>
+__simd_callee__ inline void compact(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp, uint32_t count,
+                                      __ubuf__ mqa_topk::PageOrder* order = nullptr) {
     const auto all = asc_create_mask_b16(PAT_ALL);
-    mqa_topk::select_positions(row->keys, tmp->positions, count, k);
+    if constexpr (MatchPages) {
+        static_assert(Wide);
+        mqa_topk::select_positions<true>(row->keys, tmp->positions, count, k, order, row->indices, row->upper_indices);
+    } else {
+        mqa_topk::select_positions(row->keys, tmp->positions, count, k);
+    }
     vector_uint16_t worst;
     asc_duplicate_scalar(worst, uint16_t(0), all);
     #pragma unroll
@@ -104,15 +110,16 @@ __simd_callee__ inline void compact(__ubuf__ RowFor<Wide>* row, __ubuf__ Scratch
 
 // line is a 32-byte-aligned score tile. Only [offset, offset+count) is valid.
 // The caller sends each tile once and count never exceeds 512.
-template <bool Wide>
+template <bool Wide, bool MatchPages = false, bool InputKeys = false>
 __simd_vf__ inline void consume(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp,
                                __ubuf__ bfloat16_t* line, uint32_t offset,
-                               uint32_t count, uint32_t relative_base) {
+                               uint32_t count, uint32_t relative_base,
+                               __ubuf__ mqa_topk::PageOrder* order = nullptr) {
     if (!count)
         return;
     uint32_t kept = row->count;
     if (kept + count > kCapacity) {
-        compact<Wide>(row, tmp, kept);
+        compact<Wide, MatchPages>(row, tmp, kept, order);
         kept = k;
     }
 
@@ -136,8 +143,15 @@ __simd_vf__ inline void consume(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<
         vector_bool keep;
         auto active = asc_update_mask_b16(remaining);
         asc_loadunalign_postupdate(bits, input_state, src, kLanes);
-        make_key(key, bits, flip, zero);
-        asc_lt(keep, key, threshold, active);
+        if constexpr (InputKeys)
+            key = bits;
+        else
+            make_key(key, bits, flip, zero);
+        // A later physical tile may have higher priority at the same score.
+        if constexpr (MatchPages)
+            asc_le(keep, key, threshold, active);
+        else
+            asc_lt(keep, key, threshold, active);
         asc_squeeze_and_storeunalign(positions_out, packed, position_state, position, keep);
         asc_add_scalar(position, position, uint16_t(kLanes), all);
     }
@@ -146,6 +160,32 @@ __simd_vf__ inline void consume(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<
     asc_mem_bar(VST_VLD);
     asc_mem_bar(VST_LD);
     const uint32_t found = tmp->squeezed_bytes[0] / sizeof(uint16_t);
+    if constexpr (MatchPages && InputKeys) {
+        // A full surviving tile is rare except on flat rows. If the entire
+        // tile loses ties and even its best key is at the cutoff, skip it.
+        // Keep split pages on the general path.
+        if (found == k && relative_base >= kCapacity && relative_base % 2048 <= 2048 - k &&
+            (relative_base >= order->tail || relative_base + k <= order->tail)) {
+            const uint32_t page = relative_base >= order->tail ? order->pages - 1 : relative_base >> 11;
+            if (order->priority[page] >= order->cutoff) {
+                vector_uint16_t a, b, c, d, best;
+                asc_loadalign(a, raw);
+                asc_loadalign(b, raw + kLanes);
+                asc_loadalign(c, raw + 2 * kLanes);
+                asc_loadalign(d, raw + 3 * kLanes);
+                asc_min(a, a, b, all);
+                asc_min(c, c, d, all);
+                asc_min(best, a, c, all);
+                asc_reduce_min(best, best, all);
+                asc_storealign_1st(tmp->keys, best);
+                asc_mem_bar(VST_LD);
+                if (tmp->keys[0] == row->threshold[0]) {
+                    row->count = kept;
+                    return;
+                }
+            }
+        }
+    }
     if (found) {
         vector_store_unalign key_state, index_state;
         auto* key_out = row->keys + kept;
@@ -165,7 +205,10 @@ __simd_vf__ inline void consume(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<
             vector_uint16_t pos, bits, key, index;
             asc_loadalign(pos, tmp->positions + off);
             asc_gather(bits, raw, pos, active);
-            make_key(key, bits, flip, zero);
+            if constexpr (InputKeys)
+                key = bits;
+            else
+                make_key(key, bits, flip, zero);
             asc_add_scalar(index, pos, uint16_t(relative_base - offset), all);
             const uint32_t n = found - off < kLanes ? found - off : kLanes;
             asc_storeunalign_postupdate(key_out, key_state, key, n);
@@ -189,11 +232,12 @@ __simd_vf__ inline void consume(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<
     row->count = kept + found;
 }
 
-template <bool Wide>
-__simd_vf__ inline void pack(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp) {
+template <bool Wide, bool MatchPages = false>
+__simd_vf__ inline void pack(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp,
+                            __ubuf__ mqa_topk::PageOrder* order = nullptr) {
     uint32_t valid = row->count;
     if (valid > k) {
-        compact<Wide>(row, tmp, valid);
+        compact<Wide, MatchPages>(row, tmp, valid, order);
         valid = k;
     }
     const auto all = asc_create_mask_b16(PAT_ALL);
@@ -220,9 +264,10 @@ __simd_vf__ inline void pack(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wid
     }
 }
 
-template <bool Wide>
-__aicore__ inline void finish(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp, __gm__ int32_t* dst) {
-    pack<Wide>(row, tmp);
+template <bool Wide, bool MatchPages = false>
+__aicore__ inline void finish(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp, __gm__ int32_t* dst,
+                               __ubuf__ mqa_topk::PageOrder* order = nullptr) {
+    pack<Wide, MatchPages>(row, tmp, order);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
     constexpr uint32_t bytes = k * sizeof(int32_t);
