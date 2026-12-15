@@ -209,12 +209,13 @@ static torch::Tensor fp8_fp4_paged_sparse_mqa_logits_topk(
 
 // KV is token-major (DATA, SF), without packed tail padding.
 // Block i starts at i * sparse_block_kv + ks % sparse_block_kv for each query.
-template <bool kSelect>
+template <bool kSelect, typename Projection = std::nullptr_t>
 static torch::Tensor sparse_mqa_logits_forward(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const std::pair<torch::Tensor, torch::Tensor>& kv, const torch::Tensor& weights,
     const torch::Tensor& metadata,
-    uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk) {
+    uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk,
+    Projection project_and_select = nullptr) {
     using namespace layout::sparse_mqa_logits;
     const auto& q_data = q.first;
     DJ_HOST_ASSERT(q_data.dim() == 3);
@@ -272,6 +273,11 @@ static torch::Tensor sparse_mqa_logits_forward(
             row_capacity = 65536;
             // Each core finishes one independent Q block before reusing its scratch rows.
             workspace = torch::empty({kBlockQ * num_ai_cores, align(width, 128u)}, q_data.options().dtype(torch::kBFloat16));
+        }
+        // A fused projection shares the same validation, all-fit shortcut and scratch plan.
+        if constexpr (!std::is_same_v<Projection, std::nullptr_t>) {
+            project_and_select(row_capacity, stride, output, workspace);
+            return output;
         }
     }
     launch_sparse_mqa_logits(

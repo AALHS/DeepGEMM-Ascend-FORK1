@@ -147,14 +147,13 @@ __global__ __vector__ void sparse_mqa_all_indices(
 }
 
 template <bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint32_t kTopKRowCapacity = 0>
-__global__ __mix__(1, 2) void sparse_mqa_logits_impl(
+__aicore__ inline void run_sparse_mqa_logits(
     gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv, __gm__ int16_t* kv_sf,
     __gm__ int16_t* sf_q,
     gm_ptr<bfloat16_t, Major::K> weights, gm_ptr<bfloat16_t, Major::K> logits,
     __gm__ uint32_t* metadata, uint32_t num_kv_tokens, uint32_t num_q_tokens, uint32_t topk,
     __gm__ bfloat16_t* workspace
 ) {
-    AscendC::InitSocState();
     static_assert(kSparseBlockKV == 8 || kSparseBlockKV == 16);
     const auto metadata_header = reinterpret_cast<__gm__ MetadataHeader*>(metadata);
     const uint32_t num_max_sparse_blocks = metadata_header->num_max_sparse_blocks;
@@ -530,6 +529,19 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
         for (uint32_t stage_idx = 0; stage_idx < kNumKVStages; ++ stage_idx)
             wait_intra_block(PIPE_MTE3, aiv_idx, 4);
     }
+}
+
+template <bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint32_t kTopKRowCapacity = 0>
+__global__ __mix__(1, 2) void sparse_mqa_logits_impl(
+    gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv, __gm__ int16_t* kv_sf,
+    __gm__ int16_t* sf_q,
+    gm_ptr<bfloat16_t, Major::K> weights, gm_ptr<bfloat16_t, Major::K> logits,
+    __gm__ uint32_t* metadata, uint32_t num_kv_tokens, uint32_t num_q_tokens, uint32_t topk,
+    __gm__ bfloat16_t* workspace
+) {
+    AscendC::InitSocState();
+    run_sparse_mqa_logits<kIsFP4, kNumHeads, kSparseBlockKV, kTopKRowCapacity>(
+        q, kv, kv_sf, sf_q, weights, logits, metadata, num_kv_tokens, num_q_tokens, topk, workspace);
 }
 
 } // namespace deep_gemm

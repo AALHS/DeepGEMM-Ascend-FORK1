@@ -76,6 +76,7 @@ from ._C import (
     indexer_prologue_qw,
     index_prolog_k,
     index_prolog,
+    index_qw_sparse_mqa_topk,
     fp8_fp4_mqa_logits,
     fp8_fp4_mqa_logits_topk,
     get_paged_mqa_logits_metadata,

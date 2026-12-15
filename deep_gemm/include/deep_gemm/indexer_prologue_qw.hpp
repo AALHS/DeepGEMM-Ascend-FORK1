@@ -263,11 +263,19 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
     sequence = 0;
 }
 
-template <uint32_t kBlockM, bool kWFirst = false>
+struct StoreFloatWeights {
+    using Type = float;
+    __aicore__ static inline void store(__ubuf__ float* scores, __gm__ float* w, float scale, uint32_t rows) {
+        finish_w(scores, w, scale, rows);
+    }
+};
+
+template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
-    __gm__ uint8_t* q, __gm__ uint8_t* descale_q, __gm__ float* w, uint32_t tokens, float softmax_scale) {
+    __gm__ uint8_t* q, __gm__ uint8_t* descale_q, __gm__ typename WeightStore::Type* w,
+    uint32_t tokens, float softmax_scale) {
     static_assert(kBlockM == 64);
     constexpr uint32_t kHeads = 32;
     constexpr uint32_t kQRows = 2 * kBlockM;
@@ -303,7 +311,7 @@ __aicore__ inline void run(
                     finish_q(scores, rope_sin + first * 64, rope_cos + first * 64, q + token_head * 64,
                              descale_q + token_head * 4, valid);
                 } else {
-                    finish_w(scores, w + first * kHeads, softmax_scale, valid);
+                    WeightStore::store(scores, w + first * kHeads, softmax_scale, valid);
                 }
             }
             asc_sync_intra_arrive(PIPE_V, 2 + slot);
