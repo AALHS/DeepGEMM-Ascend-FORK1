@@ -52,6 +52,14 @@ static void __instantiate() {{
                 q, kv, sf_q, sf_kv, weights, ranges, ends_or_table, indices, tokens, blocks);
 }
 
+// The dense standalone and Index_prolog kernels must select the same row capacity.
+static std::pair<bool, uint32_t> dense_mqa_tile(uint32_t heads, uint32_t rows, uint32_t max_length,
+                                                uint32_t topk, uint32_t blocks) {
+    const bool long_row = heads == 32 && max_length > 8192 && (max_length <= 32768 || topk == 512);
+    const bool compact = topk && ((heads >= 32 && max_length <= 8192) || long_row) && rows >= 4u * blocks;
+    return {compact, topk && (!compact || long_row) ? heads : 64u / heads * heads};
+}
+
 static void launch_mqa_logits(
     const MQALogitsDesc& desc, const MQALogitsConfig& config,
     const uint32_t& weights_stride, const uint32_t& logits_stride,
@@ -159,6 +167,21 @@ static void __instantiate() {{
                 num_q_tokens, context_lens, indices, metadata);
 }
 
+static uint32_t paged_select_mode(uint32_t heads, uint32_t topk, uint32_t max_context_len) {
+    uint32_t select_mode = 0;
+    if (topk) {
+        if (max_context_len <= topk)
+            select_mode = 4;  // All valid positions are selected.
+        else if (max_context_len <= 8192)
+            select_mode = 1;  // Full row fits in UB.
+        else if (heads == 32 && topk == 512)
+            select_mode = 2;  // Streaming 512-way selection.
+        else
+            select_mode = 3;  // General streaming selection.
+    }
+    return select_mode;
+}
+
 static void launch_paged_mqa_logits(
     const PagedMQALogitsDesc& desc, const PagedMQALogitsConfig& config,
     const bool& use_ascend_kv_layout,
@@ -170,17 +193,7 @@ static void launch_paged_mqa_logits(
     void* context_lens, void* block_table,
     void* indices, void* metadata, uint32_t topk, uint32_t max_context_len
 ) {
-    uint32_t select_mode = 0;
-    if (topk) {
-        if (max_context_len <= topk)
-            select_mode = 4;  // All valid positions are selected.
-        else if (max_context_len <= 8192)
-            select_mode = 1;  // Full row fits in UB.
-        else if (desc.num_heads == 32 && topk == 512)
-            select_mode = 2;  // Streaming 512-way selection.
-        else
-            select_mode = 3;  // General streaming selection.
-    }
+    const auto select_mode = paged_select_mode(desc.num_heads, topk, max_context_len);
     const auto code = std::format(R"(
 #include <deep_gemm/mqa_logits.hpp>
 

@@ -122,9 +122,9 @@ __aicore__ inline void finish_k_q0(
     scatter(split, live);
 }
 
-template <uint32_t Rows>
+template <uint32_t Rows, typename WeightStore>
 __aicore__ inline void finish_prefill_pairs(__gm__ float* sin, __gm__ float* cos, __gm__ uint8_t* q,
-                                           __gm__ uint8_t* q_sf, __gm__ float* w, float scale, bool early = false) {
+                                           __gm__ uint8_t* q_sf, __gm__ typename WeightStore::Type* w, float scale, bool early = false) {
     static_assert(Rows == 64 || Rows == 128);
     const uint32_t sub = asc_get_sub_block_id();
     const uint64_t first = block_idx * 128 + sub * 64;
@@ -169,7 +169,7 @@ __aicore__ inline void finish_prefill_pairs(__gm__ float* sin, __gm__ float* cos
         }
         if (band == 2) {
             wait_intra_block(PIPE_V, sub, 5);
-            ipqw::finish_w(w_scores.ptr(), w + first * 32, scale, 64);
+            WeightStore::store(w_scores.ptr(), w + first * 32, scale, 64);
         }
         notify(ready, slot);
         wait(ready, slot);

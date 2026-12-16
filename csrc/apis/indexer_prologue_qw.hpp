@@ -28,7 +28,7 @@ static Prepared prepare(
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
     const torch::Tensor& rope_cos, const std::optional<torch::Tensor>& q,
     const std::optional<torch::Tensor>& descale_q, const std::optional<torch::Tensor>& w,
-    bool sparse_format = false) {
+    bool sparse_format = false, bool materialize = true) {
     constexpr int64_t hidden = 5120, rank = 1280, heads = 32, dim = 128, rope = 64;
     const auto device = qr.device();
     const bool meta = qr.is_meta() && runtime->get_dry_run();
@@ -78,7 +78,7 @@ static Prepared prepare(
             DJ_HOST_ASSERT(dst->device() == device && dst->sizes() == shape && dst->scalar_type() == type,
                            "preallocated output must have the documented device, shape and dtype");
         }
-        return torch::empty(shape, qr.options().dtype(type));
+        return materialize ? torch::empty(shape, qr.options().dtype(type)) : torch::Tensor();
     };
     auto q_result = output(q, {t, heads, dim / 2}, sparse_format ? torch::kInt8 : torch::kByte);
     auto sf_result = sparse_format ? output(descale_q, {t, heads, dim / 64}, torch::kShort)
@@ -117,4 +117,3 @@ Pass FRACTAL_NZ weights and one E8M0 scale per group of 32 input channels.
 }
 
 } // namespace deep_gemm::ipqw
-

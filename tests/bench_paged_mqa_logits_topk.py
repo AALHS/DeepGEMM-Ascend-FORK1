@@ -7,9 +7,7 @@ from statistics import median
 
 import torch
 import deep_gemm
-import deep_select
 
-from bench_sparse_mqa_logits_topk import capture_calls
 from test_attention import ceil_div, quantize_mqa_tensor
 from test_mqa_logits_topk import PAD, check_indices, measure_us
 
@@ -60,6 +58,8 @@ def make_case(rows, kv, heads=32, dim=128, fp4=True, page=128, ascend_layout=Fal
 
 
 def make_calls(args, lengths, k, ascend_layout, baseline_only):
+    import deep_select
+
     def logits():
         return deep_gemm.fp8_fp4_paged_mqa_logits(*args, use_ascend_kv_layout=ascend_layout)
 
@@ -152,6 +152,7 @@ def benchmark(kv, opts):
             fn()
     torch.npu.synchronize()
     if opts.graph:
+        from bench_sparse_mqa_logits_topk import capture_calls
         graphs = {name: capture_calls(fn, opts.iterations) for name, fn in calls.items()}
         for name, value in expected.items():
             torch.testing.assert_close(graphs[name][1].cpu(), value, rtol=0, atol=0)

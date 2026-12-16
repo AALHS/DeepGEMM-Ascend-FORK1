@@ -6,6 +6,25 @@
 
 namespace deep_gemm::index_prolog {
 
+inline bool validate_inputs(
+    const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
+    const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
+    const torch::Tensor& rope_cos, const torch::Tensor& latent, const torch::Tensor& wk,
+    const torch::Tensor& norm_weight, const torch::Tensor& positions, const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& slots, const torch::Tensor& index_k_cache, float softmax_scale, double eps) {
+    const auto device = qr.device();
+    DJ_HOST_ASSERT(latent.device() == device && std::isfinite(softmax_scale));
+    for (const auto* v : {&qr, &wqb})
+        DJ_HOST_ASSERT(v->scalar_type() == torch::kFloat8_e4m3fn || v->scalar_type() == torch::kByte);
+    const bool nz = index_k::validate(latent, wk, norm_weight, positions, cos_sin_cache, slots, index_k_cache, eps);
+    // K stores can overlap reads on other blocks. A view of the cache cannot
+    // also provide an input or receive another result.
+    for (const auto* v : {&x, &qr, &wqb, &ww, &descale_qr, &descale_wqb, &rope_sin, &rope_cos,
+                          &latent, &wk, &norm_weight, &positions, &cos_sin_cache, &slots})
+        DJ_HOST_ASSERT(!index_k_cache.is_alias_of(*v), "index_k_cache must have distinct storage");
+    return nz;
+}
+
 static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> forward(
     const torch::Tensor& x, const torch::Tensor& qr, const torch::Tensor& wqb, const torch::Tensor& ww,
     const torch::Tensor& descale_qr, const torch::Tensor& descale_wqb, const torch::Tensor& rope_sin,
@@ -18,15 +37,9 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> fo
     const bool meta = qr.is_meta() && runtime->get_dry_run();
     DJ_HOST_ASSERT(meta || device.type() == c10::DeviceType::PrivateUse1, "index_prolog requires an NPU");
     const c10::OptionalDeviceGuard guard(meta ? std::nullopt : std::optional(device));
-    DJ_HOST_ASSERT(latent.device() == device && std::isfinite(softmax_scale));
-    for (const auto* v : {&qr, &wqb})
-        DJ_HOST_ASSERT(v->scalar_type() == torch::kFloat8_e4m3fn || v->scalar_type() == torch::kByte);
-    const bool nz = index_k::validate(latent, wk, norm_weight, positions, cos_sin_cache, slots, index_k_cache, eps);
-    // K stores can overlap reads on other blocks. A view of the cache cannot
-    // also provide an input or receive another result.
-    for (const auto* v : {&x, &qr, &wqb, &ww, &descale_qr, &descale_wqb, &rope_sin, &rope_cos,
-                          &latent, &wk, &norm_weight, &positions, &cos_sin_cache, &slots})
-        DJ_HOST_ASSERT(!index_k_cache.is_alias_of(*v), "index_k_cache must have distinct storage");
+    const bool nz = validate_inputs(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                    latent, wk, norm_weight, positions, cos_sin_cache, slots,
+                                    index_k_cache, softmax_scale, eps);
     for (const auto* dst : {&q, &descale_q, &w})
         DJ_HOST_ASSERT(!*dst || !index_k_cache.is_alias_of(**dst), "output aliases index_k_cache");
     const auto a = ipqw::prepare(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, w);

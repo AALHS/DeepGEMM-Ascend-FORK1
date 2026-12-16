@@ -197,7 +197,8 @@ template <
     bool kUseAscendKVLayout,
     typename MakeScheduler, bool kSelect = false, bool kCompact = false,
     bool kRing = false, bool kOnline = false, uint32_t kQHTilesOverride = 0, bool kWideIndices = false,
-    bool kShortRing = false, uint32_t kCandidateBlock = 0
+    bool kShortRing = false, uint32_t kCandidateBlock = 0,
+    bool kRowMajorQSF = false, bool kRowMajorKVSF = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -319,7 +320,10 @@ __aicore__ inline void mqa_logits_core_impl(
     static_assert(!kIsPaged or kSFIntraFlagBase + kNumKVStages <= 16, "Scale flag overflow");
 
     auto scheduler = make_scheduler(block_idx);
-    const gm_ptr<int16_t, Major::MN> sf_q_t(scheduler.get_q_sf_stride(), reinterpret_cast<uintptr_t>(sf_q));
+    // Index_prolog leaves each head's pair of int16 scales contiguous. DN2NZ
+    // can consume it directly instead of launching a GM transpose first.
+    const gm_ptr<int16_t, kRowMajorQSF ? Major::K : Major::MN> sf_q_t(
+        kRowMajorQSF ? kSFPairs : scheduler.get_q_sf_stride(), reinterpret_cast<uintptr_t>(sf_q));
     const gm_ptr<qk_dtype_t, Major::K> q_t(q.stride_outer, q.addr, q.stride_batch);
     const gm_ptr<qk_dtype_t, Major::K> kv_t(kv.stride_outer, kv.addr, kv.stride_batch);
     uint32_t q_block_idx, kv_token_base, num_kv_splits;
@@ -459,7 +463,8 @@ __aicore__ inline void mqa_logits_core_impl(
                         }
                     }
                 } else {
-                    const gm_ptr<int16_t, Major::MN> sf_kv_t(scheduler.get_kv_sf_stride(), reinterpret_cast<uintptr_t>(sf_kv));
+                    const gm_ptr<int16_t, kRowMajorKVSF ? Major::K : Major::MN> sf_kv_t(
+                        kRowMajorKVSF ? kSFPairs : scheduler.get_kv_sf_stride(), reinterpret_cast<uintptr_t>(sf_kv));
                     copy_gm_to_l1(l1kv[kv_stage_idx], kv_t.index(kv_idx, 0), actual_kv, kHeadDim,
                                   asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                     copy_gm_to_l1_mx(l1_sf_kv[kv_stage_idx], sf_kv_t.index(kv_idx, 0), actual_kv, kSFPairs,
@@ -1049,9 +1054,10 @@ template <
     uint32_t kNumHeads, uint32_t kHeadDim,
     uint32_t SPLIT_KV, uint32_t kMadM, uint32_t kNumCDStages,
     uint32_t kNumQStages, uint32_t kNumKVStages,
-    uint32_t kNumCores, bool kSelect = false, bool kCompact = false
+    uint32_t kNumCores, bool kSelect = false, bool kCompact = false,
+    bool kRowMajorQSF = false, bool kRowMajorKVSF = false
 >
-__global__ __mix__(1, 2) void mqa_logits_impl(
+__aicore__ inline void run_dense_mqa_logits(
     uint32_t num_q_tokens, uint32_t num_kv_tokens,
     gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv,
     __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
@@ -1059,7 +1065,6 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
     gm_ptr<bfloat16_t, Major::K> logits,
     __gm__ uint32_t* cu_seq_len_k_start, __gm__ uint32_t* cu_seq_len_k_end, uint32_t topk
 ) {
-    asc_init();
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     if constexpr (kSelect && kCompact && kIsFP4 && kNumHeads == 32 && kHeadDim == 128 &&
                   kMadM == 64 && SPLIT_KV == 512) {
@@ -1098,7 +1103,7 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
             };
             mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, 32u, kNumCDStages,
                                  kNumQStages, kNumKVStages, 0u, false, decltype(make_scheduler),
-                                 true, true, true, false, 4u, false, true>(
+                                 true, true, true, false, 4u, false, true, 0, kRowMajorQSF, kRowMajorKVSF>(
                 q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
             return;
         }
@@ -1119,7 +1124,8 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
         };
         mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, kEffectiveN, kEffectiveM, kNumCDStages,
                              kNumQStages, kNumKVStages, 0u, false, decltype(make_scheduler),
-                             kSelect, kCompact, kLongRow, kOnline, kLongRow ? kNumQHTiles : 0u, kWideIndices>(
+                             kSelect, kCompact, kLongRow, kOnline, kLongRow ? kNumQHTiles : 0u, kWideIndices,
+                             false, 0, kRowMajorQSF, kRowMajorKVSF>(
             q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
     };
     if constexpr (kLongRow) {
@@ -1137,12 +1143,33 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
 template <
     bool kIsFP4,
     uint32_t kNumHeads, uint32_t kHeadDim,
+    uint32_t SPLIT_KV, uint32_t kMadM, uint32_t kNumCDStages,
+    uint32_t kNumQStages, uint32_t kNumKVStages,
+    uint32_t kNumCores, bool kSelect = false, bool kCompact = false
+>
+__global__ __mix__(1, 2) void mqa_logits_impl(
+    uint32_t num_q_tokens, uint32_t num_kv_tokens,
+    gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv,
+    __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
+    gm_ptr<bfloat16_t, Major::K> weights,
+    gm_ptr<bfloat16_t, Major::K> logits,
+    __gm__ uint32_t* cu_seq_len_k_start, __gm__ uint32_t* cu_seq_len_k_end, uint32_t topk
+) {
+    asc_init();
+    run_dense_mqa_logits<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,
+                         kNumQStages, kNumKVStages, kNumCores, kSelect, kCompact>(
+        num_q_tokens, num_kv_tokens, q, kv, sf_q, sf_kv, weights, logits, cu_seq_len_k_start, cu_seq_len_k_end, topk);
+}
+
+template <
+    bool kIsFP4,
+    uint32_t kNumHeads, uint32_t kHeadDim,
     uint32_t kPageSize,
     uint32_t SPLIT_KV, uint32_t kMadM, uint32_t kNumCDStages,
     uint32_t kNumQStages, uint32_t kNumKVStages,
-    bool kUseAscendKVLayout, bool kSelect = false, uint32_t kSelectMode = 0
+    bool kUseAscendKVLayout, bool kSelect = false, uint32_t kSelectMode = 0, bool kRowMajorQSF = false
 >
-__global__ __mix__(1, 2) void paged_mqa_logits_impl(
+__aicore__ inline void run_paged_mqa_logits(
     uint32_t num_q_tokens,
     uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes,
     gm_ptr<uint8_t, Major::K> q, __gm__ int16_t* sf_q,
@@ -1155,7 +1182,6 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
     static_assert(kPageSize == 64 or kPageSize == 128, "Paged MQA logits supports PAGE_SIZE=64/128");
     static_assert(SPLIT_KV % kPageSize == 0, "SPLIT_KV must contain complete pages");
     static_assert(SPLIT_KV / kPageSize <= 8, "Page reorder supports at most four page pairs");
-    asc_init();
 
     if constexpr (kSelect) {
         static_assert(kSelectMode >= 1 && kSelectMode <= 4);
@@ -1188,22 +1214,47 @@ __global__ __mix__(1, 2) void paged_mqa_logits_impl(
         };
         mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kEffectiveM, kNumCDStages,
                              kNumQStages, kNumKVStages, kPageSize, kUseAscendKVLayout, decltype(make_scheduler),
-                             kSelect, kCompact, kCompact, kOnline, kSelect ? 4u : 0u, kOnline>(
+                             kSelect, kCompact, kCompact, kOnline, kSelect ? 4u : 0u, kOnline, false, 0, kRowMajorQSF>(
             q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
     }
 }
 
+template <
+    bool kIsFP4,
+    uint32_t kNumHeads, uint32_t kHeadDim,
+    uint32_t kPageSize,
+    uint32_t SPLIT_KV, uint32_t kMadM, uint32_t kNumCDStages,
+    uint32_t kNumQStages, uint32_t kNumKVStages,
+    bool kUseAscendKVLayout, bool kSelect = false, uint32_t kSelectMode = 0
+>
+__global__ __mix__(1, 2) void paged_mqa_logits_impl(
+    uint32_t num_q_tokens,
+    uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes,
+    gm_ptr<uint8_t, Major::K> q, __gm__ int16_t* sf_q,
+    gm_ptr<uint8_t, Major::K> fused_kv,
+    gm_ptr<bfloat16_t, Major::K> weights,
+    gm_ptr<bfloat16_t, Major::K> logits,
+    __gm__ uint32_t* context_lens, __gm__ uint32_t* block_table,
+    __gm__ uint32_t* indices, __gm__ uint32_t* metadata, uint32_t topk, uint32_t max_context_len
+) {
+    asc_init();
+    run_paged_mqa_logits<kIsFP4, kNumHeads, kHeadDim, kPageSize, SPLIT_KV, kMadM, kNumCDStages,
+                         kNumQStages, kNumKVStages, kUseAscendKVLayout, kSelect, kSelectMode>(
+        num_q_tokens, block_table_row_stride, kv_page_stride_bytes, q, sf_q, fused_kv, weights, logits,
+        context_lens, block_table, indices, metadata, topk, max_context_len);
+}
+
 // A source row has two independent selections. Four query tiles leave room
 // for two rows of block maxima per vector core, including 256K contexts.
-template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock>
-__global__ __mix__(1, 2) void mqa_candidate_topk_impl(
+template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock,
+          bool kRowMajorQSF = false, bool kRowMajorKVSF = false>
+__aicore__ inline void run_mqa_candidate_topk(
     uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
     uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
     __gm__ uint8_t* q, __gm__ uint8_t* kv, __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
     __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
     __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
 ) {
-    asc_init();
     if constexpr (kPageSize != 0) {
         // The whole-row scheduler skips requests with no valid KV.
         if ASCEND_IS_AIV {
@@ -1226,12 +1277,26 @@ __global__ __mix__(1, 2) void mqa_candidate_topk_impl(
                 core_id, num_q, bounds, requests, nullptr, ends_or_table, table_stride, page_stride, kv_length);
     };
     mqa_logits_core_impl<true, 32, 128, 512, 32, 2, 2, 4, kPageSize, false, decltype(make_scheduler),
-                         true, true, true, true, 4, true, false, kCandidateBlock>(
+                         true, true, true, true, 4, true, false, kCandidateBlock, kRowMajorQSF, kRowMajorKVSF>(
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(q)},
         gm_ptr<uint8_t>{64, reinterpret_cast<uintptr_t>(kv)}, sf_q, sf_kv,
         gm_ptr<bfloat16_t>{weight_stride, reinterpret_cast<uintptr_t>(weights)},
         gm_ptr<bfloat16_t>{512, reinterpret_cast<uintptr_t>(tokens)},
         make_scheduler, 512, blocks, block_topk);
+}
+
+template <uint32_t kNumCores, uint32_t kPageSize, uint32_t kCandidateBlock>
+__global__ __mix__(1, 2) void mqa_candidate_topk_impl(
+    uint32_t num_q, uint32_t kv_length, uint32_t block_topk,
+    uint32_t weight_stride, uint32_t table_stride, uint64_t page_stride,
+    __gm__ uint8_t* q, __gm__ uint8_t* kv, __gm__ int16_t* sf_q, __gm__ int16_t* sf_kv,
+    __gm__ bfloat16_t* weights, __gm__ uint32_t* bounds, __gm__ uint32_t* ends_or_table,
+    __gm__ uint32_t* requests, __gm__ int32_t* tokens, __gm__ int32_t* blocks
+) {
+    asc_init();
+    run_mqa_candidate_topk<kNumCores, kPageSize, kCandidateBlock>(
+        num_q, kv_length, block_topk, weight_stride, table_stride, page_stride, q, kv, sf_q, sf_kv,
+        weights, bounds, ends_or_table, requests, tokens, blocks);
 }
 
 } // namespace deep_gemm

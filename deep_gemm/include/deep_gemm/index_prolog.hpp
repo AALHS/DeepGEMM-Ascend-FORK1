@@ -9,18 +9,17 @@
 
 namespace deep_gemm::index_prolog {
 
-template <uint32_t H, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows>
-__global__ __mix__(1, 2) void kernel(
+template <uint32_t H, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows, typename WeightStore = ipqw::StoreFloatWeights>
+__aicore__ inline void run_prolog(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sin, __gm__ float* cos,
-    __gm__ uint8_t* q, __gm__ uint8_t* q_sf, __gm__ float* w,
+    __gm__ uint8_t* q, __gm__ uint8_t* q_sf, __gm__ typename WeightStore::Type* w,
     __gm__ bfloat16_t* latent, __gm__ bfloat16_t* wk, __gm__ bfloat16_t* gamma,
     __gm__ std::conditional_t<Pos64, int64_t, int32_t>* positions, __gm__ float* cos_sin,
     __gm__ int32_t* slots, __gm__ uint8_t* cache, __gm__ bfloat16_t* projected,
     uint32_t t, uint32_t s, uint32_t k_begin, float scale, uint32_t page_size,
     uint64_t pages, uint64_t page_stride, uint64_t x_stride, uint64_t w_stride, uint64_t trig_stride,
     float eps_hi, float eps_lo) {
-    asc_init();
     const uint32_t rank = block_idx, blocks = get_block_num();
     const auto run_k = [&](uint32_t first) __aicore__ {
         index_k::run<H, NZ, Pos64, Dr, NeoX, Rows, true>(
@@ -44,7 +43,7 @@ __global__ __mix__(1, 2) void kernel(
                                              page_stride, trig_stride, eps_hi, eps_lo, sin, cos);
                 else
                     run_k(0);
-                finish_prefill_pairs<Rows>(sin, cos, q, q_sf, w, scale, early);
+                finish_prefill_pairs<Rows, WeightStore>(sin, cos, q, q_sf, w, scale, early);
                 return;
             }
         }
@@ -52,7 +51,7 @@ __global__ __mix__(1, 2) void kernel(
         run_k(0);
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
         if DG_IS_AIV {
-            finish_prefill_pairs<Rows>(sin, cos, q, q_sf, w, scale);
+            finish_prefill_pairs<Rows, WeightStore>(sin, cos, q, q_sf, w, scale);
             return;
         }
 #endif
@@ -71,13 +70,31 @@ __global__ __mix__(1, 2) void kernel(
 
     // Decode keeps the physical grid stride. All W tiles fit in the first
     // wave, so no Q/W work belongs to a block in the dedicated K range.
-    ipqw::run<64, prefill>(x, qr, wqb, ww, qr_sf, wqb_sf, sin, cos, q, q_sf, w, t, scale);
+    ipqw::run<64, prefill, WeightStore>(x, qr, wqb, ww, qr_sf, wqb_sf, sin, cos, q, q_sf, w, t, scale);
     if constexpr (!prefill) {
         // Q/W has consumed all releases. The general K path synchronizes
         // the whole Cube grid, including blocks that had no Q/W tiles.
         if (!k_begin && s)
             run_k(0);
     }
+}
+
+template <uint32_t H, bool NZ, bool Pos64, uint32_t Dr, bool NeoX, uint32_t Rows>
+__global__ __mix__(1, 2) void kernel(
+    __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
+    __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sin, __gm__ float* cos,
+    __gm__ uint8_t* q, __gm__ uint8_t* q_sf, __gm__ float* w,
+    __gm__ bfloat16_t* latent, __gm__ bfloat16_t* wk, __gm__ bfloat16_t* gamma,
+    __gm__ std::conditional_t<Pos64, int64_t, int32_t>* positions, __gm__ float* cos_sin,
+    __gm__ int32_t* slots, __gm__ uint8_t* cache, __gm__ bfloat16_t* projected,
+    uint32_t t, uint32_t s, uint32_t k_begin, float scale, uint32_t page_size,
+    uint64_t pages, uint64_t page_stride, uint64_t x_stride, uint64_t w_stride, uint64_t trig_stride,
+    float eps_hi, float eps_lo) {
+    asc_init();
+    run_prolog<H, NZ, Pos64, Dr, NeoX, Rows>(
+        x, qr, wqb, ww, qr_sf, wqb_sf, sin, cos, q, q_sf, w, latent, wk, gamma, positions, cos_sin, slots,
+        cache, projected, t, s, k_begin, scale, page_size, pages, page_stride, x_stride, w_stride, trig_stride,
+        eps_hi, eps_lo);
 }
 
 } // namespace deep_gemm::index_prolog
