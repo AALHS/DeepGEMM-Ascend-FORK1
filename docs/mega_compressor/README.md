@@ -1,5 +1,7 @@
 # mega_compressor
 
+[2026-12-16 · Decode batch 16 优化与实测](decode_b16.md)　16×6 的 FP4 / FP8 耗时降低 18.38% / 18.65%，16×1 降低 43.31% / 25.80%。
+
 **2026-12-14 更新**　4 号卡 96×1 的 FP4 / FP8 融合耗时分别为 **18.374 / 18.043 µs**。16×6 为 **19.946 / 18.786 µs**，Prefill 4096 为 **120.7525 / 118.741 µs**。
 
 [最新 msprof 对照表](../DeepInfer融合算子性能汇总.md#megacompressor) · [两批结果 CSV](../../benchmarks/mega_compressor_950dt_20261214.csv) · [原始记录与小算子耗时](../../benchmarks/deepinfer_cv_950dt_20261214.zip)
