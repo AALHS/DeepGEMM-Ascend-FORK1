@@ -179,6 +179,10 @@ Grouped GEMM for DeepSeek MoE experts (FP8×FP4, BF16 output). `#Groups` is the 
 
 [`deep_gemm.index_qw_sparse_mqa_topk`](docs/index_qw_sparse_mqa_topk/README.md) combines Q/W projection with non-paged MXFP4 sparse MQA and token selection on dav-3510. It consumes prepared sparse metadata and returns compact TopK positions.
 
+[`deep_gemm.index_prolog_paged_mqa_logits_topk`](docs/index_prolog_paged_mqa_logits_topk/README.md) selects sorted logical positions directly from the updated paged K cache. It supports 64- and 128-token logical pages and optional candidate block output in a single mixed kernel.
+
+[`deep_gemm.index_prolog_mqa_logits_topk`](docs/index_prolog_mqa_logits_topk/README.md) fuses Index_prolog and dense MQA TopK. It scores the updated single-page K cache or an independent nonpaged KV history and returns indices relative to each query's start.
+
 [`deep_gemm.index_qw_paged_sparse_mqa_topk`](docs/index_qw_paged_sparse_mqa_topk/README.md) projects Q/W and selects compact MXFP4 positions from paged KV in one launch. It shares FIRST/REUSE snapshots with the existing paged sparse MQA APIs.
 
 ### MQA Logits
