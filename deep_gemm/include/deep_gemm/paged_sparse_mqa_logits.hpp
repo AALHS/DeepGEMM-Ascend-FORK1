@@ -200,7 +200,7 @@ __global__ __vector__ void paged_sparse_mqa_all_indices(
 
 template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride,
           uint32_t kPageKV, bool kSelect = false, bool kAllFit = false, uint32_t kLocalTokens = kMaxOutputTokens>
-__global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
+__aicore__ inline void run_paged_sparse_mqa_logits(
     uint32_t weights_stride, uint32_t logits_stride,
     __gm__ uint8_t* q, __gm__ int16_t* sf_q, __gm__ uint8_t* raw_kv,
     __gm__ uint8_t* compact, __gm__ bfloat16_t* weights, __gm__ bfloat16_t* logits,
@@ -248,7 +248,6 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     static_assert(kShortFirst || mqa_topk::kMaxK * sizeof(int32_t) <= kLocalTokens * sizeof(bfloat16_t));
     static_assert(l1_sf_kv.offset(kNumKVStages) <= L1SizeBytes);
     static_assert(single.offset(4) <= L0ASizeBytes && l0c.offset(2) <= L0CSizeBytes);
-    asc_init();
     const auto ranges = reinterpret_cast<__gm__ SplitKVRange*>(kv_splits);
     const uint32_t first_begin = ranges[2 * block_idx].begin, second_begin = ranges[2 * block_idx + 1].begin;
     const uint32_t num_first_kv_splits = ranges[2 * block_idx].end - first_begin;
@@ -660,6 +659,22 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
             }
         }
     }
+}
+
+template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride,
+          uint32_t kPageKV, bool kSelect = false, bool kAllFit = false, uint32_t kLocalTokens = kMaxOutputTokens>
+__global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
+    uint32_t weights_stride, uint32_t logits_stride,
+    __gm__ uint8_t* q, __gm__ int16_t* sf_q, __gm__ uint8_t* raw_kv,
+    __gm__ uint8_t* compact, __gm__ bfloat16_t* weights, __gm__ bfloat16_t* logits,
+    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits,
+    uint32_t num_q_tokens, uint32_t topk, uint32_t work_stride, __gm__ bfloat16_t* workspace, __gm__ uint32_t* row_info
+) {
+    asc_init();
+    run_paged_sparse_mqa_logits<kFirst, kIsFP4, kNumHeads, kSparseBlockKV, kPageStride, kPageKV,
+                                 kSelect, kAllFit, kLocalTokens>(
+        weights_stride, logits_stride, q, sf_q, raw_kv, compact, weights, logits, physical_kv_token_starts,
+        mapping, kv_splits, num_q_tokens, topk, work_stride, workspace, row_info);
 }
 
 } // namespace deep_gemm

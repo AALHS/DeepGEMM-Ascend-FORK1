@@ -71,11 +71,16 @@ static void __instantiate() {{
                 metadata + layout.kv_splits_offset, metadata + layout.row_info_offset);
 }
 
+struct PagedSparseProjection {
+    void *x, *qr, *wqb, *ww, *qr_sf, *wqb_sf, *sin, *cos;
+    float scale;
+};
+
 static void launch_paged_sparse_mqa_logits(
     const PagedSparseMQALayout& layout, bool is_first, uint32_t num_heads,
     uint32_t weights_stride, uint32_t output_stride, uint64_t page_stride,
     void* q, void* sf_q, void* raw_kv, void* weights, void* output, uint8_t* metadata,
-    uint32_t topk, uint32_t work_stride, void* workspace
+    uint32_t topk, uint32_t work_stride, void* workspace, const PagedSparseProjection* projection = nullptr
 ) {
     using namespace layout::paged_sparse_mqa_logits;
     const bool select = topk != 0;
@@ -102,6 +107,31 @@ static void __instantiate() {
     const uint32_t width = layout.num_max_sparse_blocks * layout.sparse_block_kv;
     const bool short_first = is_first && select && !all_fit && layout.is_fp4 && num_heads == 32 &&
                              layout.sparse_block_kv == 8 && width <= 2048 && topk <= 1024;
+    // When all columns fit, FIRST still has to pack KV, but neither phase needs Q/W.
+    if (projection && !all_fit) {
+        DJ_HOST_ASSERT(select && layout.is_fp4 && num_heads == 32 && weights_stride == 32);
+        const auto code = std::format(R"(
+#include <deep_gemm/index_qw_paged_sparse_mqa_topk.hpp>
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::qw_paged_sparse::kernel<{}, {}, {}, {}, {}>);
+}}
+)", is_first, layout.sparse_block_kv,
+            is_first ? page_stride : kCompactPageTokens * (64 + kSparseSFBytes),
+            is_first ? layout.page_kv : kCompactPageTokens, short_first ? 2048u : kMaxOutputTokens);
+        constexpr auto name = "index_qw_paged_sparse_mqa_topk";
+        if (runtime->get_dry_run()) {
+            jit->compile_without_load(name, code);
+            return;
+        }
+        const auto kernel = jit->compile(name, code);
+        const auto& p = *projection;
+        jit->launch(kernel, {.num_blocks = layout.num_ai_cores, .num_ubuf_bytes = kSparseUBBytes},
+                    p.x, p.qr, p.wqb, p.ww, p.qr_sf, p.wqb_sf, p.sin, p.cos, p.scale,
+                    q, sf_q, weights, raw_kv, metadata + layout.compact_offset, output,
+                    metadata + layout.physical_blocks_offset, metadata, metadata + layout.kv_splits_offset,
+                    layout.num_q_tokens, topk, output_stride, work_stride, workspace, metadata + layout.row_info_offset);
+        return;
+    }
     const auto code = std::format(R"(
 #include <deep_gemm/paged_sparse_mqa_logits.hpp>
 static void __instantiate() {{

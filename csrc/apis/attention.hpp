@@ -122,7 +122,8 @@ template <bool kSelect>
 static torch::Tensor paged_sparse_mqa_logits_forward(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const torch::Tensor& raw_kv, const torch::Tensor& weights,
-    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk) {
+    const torch::Tensor& metadata, bool is_first, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv, uint32_t topk,
+    const PagedSparseProjection* projection = nullptr) {
     using namespace layout::paged_sparse_mqa_logits;
     const auto& q_data = q.first;
     DJ_HOST_ASSERT(q_data.dim() == 4 and q_data.size(1) == 1);
@@ -181,7 +182,7 @@ static torch::Tensor paged_sparse_mqa_logits_forward(
         launch_paged_sparse_mqa_logits(layout, first, num_heads, weights.stride(0), output_stride,
             raw_kv.stride(0), q_data.data_ptr(), sf_q.data_ptr(), raw_kv.data_ptr(), weights.data_ptr(),
             output.data_ptr(), runtime->get_dry_run() ? nullptr : metadata.data_ptr<uint8_t>(),
-            topk, work_stride, workspace.defined() ? workspace.data_ptr() : nullptr);
+            topk, work_stride, workspace.defined() ? workspace.data_ptr() : nullptr, projection);
     };
     launch(is_first);
     if (runtime->get_dry_run())

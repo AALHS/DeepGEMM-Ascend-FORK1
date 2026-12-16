@@ -127,17 +127,16 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, pag
     return metadata
 
 
-def _run_paged_sparse_mqa(op, q, kv_cache, weights, metadata, num_max_sparse_blocks, sparse_block_kv, *args):
+def _run_paged_sparse_mqa(op, inputs, rows, dtype, kv_cache, metadata, num_max_sparse_blocks, sparse_block_kv, *args):
     state = getattr(metadata, '_paged_sparse_mqa_state', None)
     if state is None:
         raise TypeError('metadata must come from get_paged_sparse_mqa_logits_metadata')
     config, is_first = state
-    expected = (q[0].shape[0], num_max_sparse_blocks, sparse_block_kv,
-                kv_cache.shape[1], get_num_sms(), q[0].dtype)
+    expected = (rows, num_max_sparse_blocks, sparse_block_kv, kv_cache.shape[1], get_num_sms(), dtype)
     if config != expected:
         raise RuntimeError('metadata does not match the current paged sparse MQA configuration')
     dry_run = _C.get_dry_run()
-    result = op(q, kv_cache, weights, metadata, is_first, num_max_sparse_blocks, sparse_block_kv, *args)
+    result = op(*inputs, metadata, is_first, num_max_sparse_blocks, sparse_block_kv, *args)
     if is_first and not dry_run:
         metadata._paged_sparse_mqa_state = (config, False)
     return result
@@ -150,8 +149,8 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
     The first call caches KV; later calls reuse that snapshot with the current Q and
     weights. Regenerate metadata after changing KV contents, even if indices are unchanged.
     """
-    return _run_paged_sparse_mqa(_C._fp8_fp4_paged_sparse_mqa_logits, q, kv_cache, weights, metadata,
-                                 num_max_sparse_blocks, sparse_block_kv)
+    return _run_paged_sparse_mqa(_C._fp8_fp4_paged_sparse_mqa_logits, (q, kv_cache, weights),
+                                 q[0].shape[0], q[0].dtype, kv_cache, metadata, num_max_sparse_blocks, sparse_block_kv)
 
 
 def fp8_fp4_paged_sparse_mqa_logits_topk(q, kv_cache, weights, metadata,
@@ -166,8 +165,26 @@ def fp8_fp4_paged_sparse_mqa_logits_topk(q, kv_cache, weights, metadata,
     Both paged sparse logits operations share the same KV snapshot: whichever is
     called first populates it. Prepare new metadata to use updated KV contents.
     """
-    return _run_paged_sparse_mqa(_C._fp8_fp4_paged_sparse_mqa_logits_topk, q, kv_cache, weights, metadata,
+    return _run_paged_sparse_mqa(_C._fp8_fp4_paged_sparse_mqa_logits_topk, (q, kv_cache, weights),
+                                 q[0].shape[0], q[0].dtype, kv_cache, metadata,
                                  num_max_sparse_blocks, sparse_block_kv, topk, sorted_index)
+
+
+def index_qw_paged_sparse_mqa_topk(x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos,
+                                    kv_cache, metadata, num_max_sparse_blocks, sparse_block_kv, topk,
+                                    *, softmax_scale, sorted_index=True):
+    """Project Q/W and select compact paged MXFP4 MQA positions on dav-3510.
+
+    Projection inputs follow indexer_prologue_qw. Use get_paged_sparse_mqa_logits_metadata
+    with torch.int8 and [page DATA | page SF] KV. FIRST caches KV and later calls
+    share that snapshot with both paged sparse MQA operations. Prepare fresh metadata
+    after KV changes. Returns ascending int32[T, topk] positions padded with INT_MAX.
+    """
+    inputs = (x, qr, wqb, ww, descale_qr, descale_wqb, rope_sin, rope_cos, kv_cache)
+    return _run_paged_sparse_mqa(_C._index_qw_paged_sparse_mqa_topk, inputs, qr.size(0), torch.int8,
+                                 kv_cache, metadata, num_max_sparse_blocks, sparse_block_kv, topk,
+                                 softmax_scale, sorted_index)
+
 
 from .mega import (
     SymmBuffer,

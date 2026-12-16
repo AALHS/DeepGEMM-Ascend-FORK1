@@ -19,6 +19,7 @@
 #include "apis/index_prolog_k.hpp"
 #include "apis/index_prolog.hpp"
 #include "apis/index_qw_sparse_mqa_topk.hpp"
+#include "apis/index_qw_paged_sparse_mqa_topk.hpp"
 #include "apis/experimental.hpp"
 
 #pragma GCC diagnostic push
@@ -53,6 +54,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::index_k::register_apis(m);
     deep_gemm::index_prolog::register_apis(m);
     deep_gemm::qw_sparse::register_apis(m);
+    deep_gemm::qw_paged_sparse::register_apis(m);
     deep_jit::register_python_api(m, deep_gemm::jit);
 
     // Register experimental kernels

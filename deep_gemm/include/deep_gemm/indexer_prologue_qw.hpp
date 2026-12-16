@@ -270,7 +270,8 @@ struct StoreFloatWeights {
     }
 };
 
-template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights>
+template <uint32_t kBlockM, bool kWFirst = false, typename WeightStore = StoreFloatWeights,
+          uint32_t kStoreHeads = 16>
 __aicore__ inline void run(
     __gm__ bfloat16_t* x, __gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb, __gm__ bfloat16_t* ww,
     __gm__ int16_t* descale_qr, __gm__ int16_t* descale_wqb, __gm__ float* rope_sin, __gm__ float* rope_cos,
@@ -333,11 +334,11 @@ __aicore__ inline void run(
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     } else if (tokens % (kQRows * get_block_num()) == 0) {
         // Whole waves of row tiles give every core a complete 32-head row tile.
-        project_q_head_groups<32, 16>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
+        project_q_head_groups<32, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
                                       sequence);
 #endif
     } else if (tokens >= 256) {
-        project_q_head_groups<16>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
+        project_q_head_groups<16, kStoreHeads>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
                                   sequence);
     } else {
         for (uint32_t head = block_idx; head < kHeads; head += get_block_num())
