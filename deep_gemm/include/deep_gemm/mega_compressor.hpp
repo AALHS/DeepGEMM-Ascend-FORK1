@@ -4,6 +4,7 @@
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 #include <deep_gemm/simd/mega_compressor_group_decode.hpp>
 #include <deep_gemm/simd/mega_compressor_decode_b16.hpp>
+#include <deep_gemm/mega_compressor_project_b16.hpp>
 #endif
 
 namespace deep_gemm::mega_compressor {
@@ -215,6 +216,12 @@ __global__ __mix__(1, 2) void mega_compressor_impl(Args) {
     if DG_IS_AIC {
         if constexpr (Hidden == 5120) {
             // Two 48-row tiles and sixteen 64-column tiles fill a 32-Cube wave.
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+            if (kSingleB16 && a.batch == 16 && a.tokens == 96 && !a.cu && !a.cu_out &&
+                a.state && a.wgate && a.ring_size > 6)
+                project_b16(a);
+            else
+#endif
             if (a.tokens == 96)
                 project<Hidden, Cores, 48, 64, 256, 1024>(a);
             else if (a.tokens >= 512)

@@ -60,3 +60,39 @@ def test_decode_b16_state_and_cache(width, seq, ring, gate_first, padding, offse
     expected_raw, cache = make_cache(width, 'cpu', pages)
     store_reference(actual, valid, args, cache)
     assert torch.equal(raw.cpu(), expected_raw)
+
+
+@pytest.mark.parametrize('width', [288, 528])
+def test_decode_b16_reuse_state(width):
+    """Reuse the final unpaired token after wrapping a seven-slot ring."""
+    pytest.importorskip('torch_npu')
+    if not torch.npu.is_available():
+        pytest.skip('requires Ascend NPU')
+    import deep_gemm
+
+    batch, seq, hidden = 16, 6, 5120
+    gen = torch.Generator().manual_seed(1607)
+    args = make_case(width, 'empty', True, False, hidden)
+    rows = torch.arange(batch, dtype=torch.int32)
+    tokens = torch.arange(batch * seq, dtype=torch.int32)
+    args.update(state_block_table=rows.flip(0), start_pos=rows + 6,
+                state_cache=torch.randn(batch, 7, 2, 512, generator=gen))
+    # A non-power-of-two page length and padded page pitch exercise both offsets.
+    raw, pages = make_cache(width, 'npu', pages=39, per_page=5)
+    expected_raw, expected_pages = make_cache(width, 'cpu', pages=39, per_page=5)
+    state = args['state_cache'].npu()
+    for step, used in enumerate((None, rows % (seq + 1))):
+        slots = tokens.flip(0) + step * batch * seq
+        slots[::5] = -1
+        args.update(x=(torch.randint(-4, 5, (batch, seq, hidden), generator=gen) / 32).bfloat16(),
+                    positions_c=(tokens.long() + step) % 32, seqused=used, slot_mapping_store_ca=slots)
+        expected, valid, next_state = reference(args)
+        device_args = {k: v.npu() if isinstance(v, torch.Tensor) else v
+                       for k, v in args.items() if k not in ('state_cache', 'cmp_kv_cache')}
+        actual = deep_gemm.mega_compressor(**device_args, state_cache=state, cmp_kv_cache=pages).cpu()
+        torch.testing.assert_close(actual[valid], expected[valid], rtol=0.008, atol=1e-5)
+        assert torch.count_nonzero(actual[~valid]) == 0
+        assert torch.equal(state.cpu(), next_state)
+        store_reference(actual, valid, args, expected_pages)
+        assert torch.equal(raw.cpu(), expected_raw)
+        args.update(state_cache=next_state, start_pos=args['start_pos'] + seq)
