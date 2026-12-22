@@ -74,20 +74,21 @@ static void v41f_qkv_lora(
         return true;
     };
     const bool wa_nz = is_nz(qkv_weight.first), wb_nz = is_nz(q_b_weight.first);
+    // The P2 decode-96 kernel only implements the ND FP8 weight path.
+    DJ_HOST_ASSERT(not wa_nz and not wb_nz,
+                   "v41f_qkv_lora supports ND FP8 projection weights only; native FRACTAL_NZ "
+                   "weights are not wired into this kernel revision");
 
     // Instantiate, compile and launch the fused kernel
     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
-    // Keep the original three-argument instantiation for ND-only checkouts
-    // used by the revision benchmark.
-    const auto layouts = wa_nz or wb_nz ? std::format(", {}, {}", wa_nz, wb_nz) : std::string{};
     const auto code = std::format(R"(
 #include <deep_gemm/experimental/v41f_qkv_lora.hpp>
 
 using namespace deep_gemm::experimental;
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&v41f_qkv_lora_kernel<{}, {}, {}{}>);
+    auto p = reinterpret_cast<void*>(&v41f_qkv_lora_kernel<{}, {}, {}>);
 }}
-)", n, block_m, m <= block_m, layouts);
+)", n, block_m, m <= block_m);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("v41f_qkv_lora", code);
         return;
